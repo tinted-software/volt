@@ -1176,7 +1176,7 @@ pub unsafe extern "C" fn glMaterialfv(_face: GLenum, pname: GLenum, params: *con
     }
     with_context(|ctx| match pname {
         GL_AMBIENT_AND_DIFFUSE | GL_DIFFUSE | GL_AMBIENT => {
-            ctx.material_ambient_diffuse = [
+            let color = [
                 *params.add(0),
                 *params.add(1),
                 *params.add(2),
@@ -1186,6 +1186,15 @@ pub unsafe extern "C" fn glMaterialfv(_face: GLenum, pname: GLenum, params: *con
                     *params.add(3)
                 },
             ];
+            if let Some(list) = &mut ctx.active_display_list {
+                list.push_op(
+                    crate::gles::display_list::DisplayListOp::MaterialAmbientDiffuse(color),
+                );
+                if ctx.display_list_mode == GL_COMPILE {
+                    return;
+                }
+            }
+            ctx.material_ambient_diffuse = color;
         }
         _ => {}
     });
@@ -1277,21 +1286,96 @@ pub unsafe extern "C" fn glClear(mask: GLbitfield) {
 pub unsafe extern "C" fn glPixelStorei(_pname: GLenum, _param: GLint) {}
 
 pub unsafe extern "C" fn glReadPixels(
-    _x: GLint,
-    _y: GLint,
+    x: GLint,
+    y: GLint,
     width: GLsizei,
     height: GLsizei,
-    _format: GLenum,
-    _type_: GLenum,
+    format: GLenum,
+    type_: GLenum,
     pixels: *mut c_void,
 ) {
     if pixels.is_null() || width <= 0 || height <= 0 {
         return;
     }
-    // Fill with opaque black by default if not read back
-    let size = (width * height * 4) as usize;
-    core::ptr::write_bytes(pixels as *mut u8, 0, size);
-    // MISSING: readback via hal CopyImageToBuffer (Phase 2/4).
+    const GL_BGRA_EXT: GLenum = 0x80E1;
+    let bpp = match format {
+        GL_RGB => 3usize,
+        GL_RGBA | GL_BGRA_EXT => 4usize,
+        _ => return,
+    };
+    if type_ != GL_UNSIGNED_BYTE {
+        return;
+    }
+    let out = core::slice::from_raw_parts_mut(pixels as *mut u8, (width * height) as usize * bpp);
+    out.fill(0);
+
+    with_context(|ctx| {
+        flush_pending(ctx);
+        let Some(cid) = ctx.color_image else {
+            return;
+        };
+        let Some(img) = ctx.hal_device.image(cid) else {
+            return;
+        };
+        let src = img.slice();
+        let pitch = img.row_pitch as usize;
+        let is_bgra = img.format == crate::hal::Format::B8G8R8A8Unorm;
+
+        for row in 0..height {
+            let gl_y = y + row;
+            if gl_y < 0 || gl_y >= img.height as i32 {
+                continue;
+            }
+            // OpenGL readback is bottom-up; HAL images are top-down.
+            let src_y = (img.height as i32 - 1 - gl_y) as usize;
+            let row_off = src_y * pitch;
+            for col in 0..width {
+                let gl_x = x + col;
+                if gl_x < 0 || gl_x >= img.width as i32 {
+                    continue;
+                }
+                let src_off = row_off + (gl_x as usize) * 4;
+                if src_off + 4 > src.len() {
+                    continue;
+                }
+                let (r, g, b, a) = if is_bgra {
+                    (
+                        src[src_off + 2],
+                        src[src_off + 1],
+                        src[src_off],
+                        src[src_off + 3],
+                    )
+                } else {
+                    (
+                        src[src_off],
+                        src[src_off + 1],
+                        src[src_off + 2],
+                        src[src_off + 3],
+                    )
+                };
+                let dst_off = ((row * width + col) as usize) * bpp;
+                match format {
+                    GL_RGB => {
+                        out[dst_off] = r;
+                        out[dst_off + 1] = g;
+                        out[dst_off + 2] = b;
+                    }
+                    GL_BGRA_EXT => {
+                        out[dst_off] = b;
+                        out[dst_off + 1] = g;
+                        out[dst_off + 2] = r;
+                        out[dst_off + 3] = a;
+                    }
+                    _ => {
+                        out[dst_off] = r;
+                        out[dst_off + 1] = g;
+                        out[dst_off + 2] = b;
+                        out[dst_off + 3] = a;
+                    }
+                }
+            }
+        }
+    });
 }
 
 pub unsafe extern "C" fn glFlush() {

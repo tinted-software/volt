@@ -27,4 +27,4 @@ echo "==> Checking volt-gpu ($TARGET, --no-default-features --features gles,virt
 cargo check -p volt-gpu --target "$TARGET" --no-default-features --features gles,virtio
 
 echo "==> Building volt-baremetal ($TARGET, release)"
-(cd crates/baremetal && cargo build --release)
+(cd examples/baremetal && cargo build --release)

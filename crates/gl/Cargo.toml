@@ -13,6 +13,7 @@ crate-type = ["rlib", "staticlib", "cdylib"]
 [features]
 default = ["std", "capi"]
 std = ["volt-gpu/std"]
+amdgpu = ["volt-gpu/amdgpu"]
 capi = []
 
 [dependencies]

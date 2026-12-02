@@ -573,7 +573,6 @@ dependencies = [
  "pliron-llvm",
  "smallvec",
  "volt-compiler",
- "volt-hw",
 ]
 
 [[package]]

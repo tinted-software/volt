@@ -1,0 +1,21 @@
+[workspace]
+
+[package]
+name = "volt-baremetal"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+volt-compiler = { path = "../../crates/compiler", default-features = false, features = ["aarch64"] }
+volt-emulator = { path = "../../crates/emulator", default-features = false }
+volt-gpu = { path = "../../crates/gpu", default-features = false }
+
+[profile.dev]
+panic = "abort"
+opt-level = 1
+
+[profile.release]
+panic = "abort"
+opt-level = 3

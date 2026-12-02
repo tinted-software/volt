@@ -45,6 +45,7 @@ pub enum DisplayListOp {
     Enable(GLenum),
     Disable(GLenum),
     Color4f(f32, f32, f32, f32),
+    MaterialAmbientDiffuse([f32; 4]),
     Normal3f(f32, f32, f32),
     TexCoord2f(f32, f32),
     BlendFunc(GLenum, GLenum),

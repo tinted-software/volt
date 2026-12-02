@@ -8,7 +8,7 @@ members = [
     "crates/vulkan",
     "crates/emulator",
 ]
-exclude = ["crates/baremetal"]
+exclude = ["examples/baremetal"]
 
 [workspace.package]
 version = "0.1.0"

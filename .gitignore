@@ -1,4 +1,4 @@
 /target/
-/crates/baremetal/target/
+/examples/baremetal/target/
 .cache/
 .DS_Store

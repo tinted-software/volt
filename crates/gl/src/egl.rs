@@ -35,6 +35,8 @@ pub struct EglSurfaceState {
     /// DRI3/Present zero-copy path; preferred over SHM when available.
     #[cfg(all(feature = "std", target_os = "linux"))]
     pub dri3_surface: Option<volt_gpu::wsi::dri3::Dri3Surface>,
+    #[cfg(all(feature = "std", target_os = "linux"))]
+    pub wayland_surface: Option<volt_gpu::wsi::wayland::WaylandShmSurface>,
     #[cfg(not(target_os = "linux"))]
     pub sw_surface: volt_gpu::wsi::sw::SoftwareSurface,
 }
@@ -196,7 +198,7 @@ pub unsafe fn egl_choose_config(
     // `egl_get_config_attrib`, which is the query side of the same contract.
     const CONFIG_ID: EGLint = 1;
     const SURFACE_TYPE_VAL: EGLint = EGL_WINDOW_BIT | EGL_PBUFFER_BIT;
-    const RENDERABLE_TYPE_VAL: EGLint = EGL_OPENGL_ES_BIT | EGL_OPENGL_ES2_BIT;
+    const RENDERABLE_TYPE_VAL: EGLint = EGL_OPENGL_ES_BIT | EGL_OPENGL_ES2_BIT | EGL_OPENGL_BIT;
     // Match kind: 0 = exact, 1 = at-least (config value >= requested),
     // 2 = bitmask (every requested bit set in the config's value).
     const CONFIG_ATTRIBS: &[(EGLint, EGLint, u8)] = &[
@@ -262,7 +264,7 @@ pub unsafe fn egl_choose_config(
 }
 static STRING_VENDOR: &[u8] = b"Vantage\0";
 static STRING_VERSION: &[u8] = b"1.4 Vantage EGL 1.4\0";
-static STRING_CLIENT_APIS: &[u8] = b"OpenGL_ES \0";
+static STRING_CLIENT_APIS: &[u8] = b"OpenGL OpenGL_ES\0";
 static STRING_EXTENSIONS: &[u8] = b"EGL_KHR_create_context EGL_KHR_surfaceless_context \
 EGL_KHR_image_base EGL_KHR_fence_sync EGL_KHR_wait_sync EGL_KHR_get_all_proc_addresses\0";
 static CLIENT_EXTENSIONS: &[u8] = b"EGL_EXT_platform_base EGL_EXT_platform_x11 \
@@ -308,7 +310,7 @@ pub unsafe fn egl_get_config_attrib(
         EGL_DEPTH_SIZE => *value = 24,
         EGL_STENCIL_SIZE => *value = 8,
         EGL_SURFACE_TYPE => *value = EGL_WINDOW_BIT | EGL_PBUFFER_BIT,
-        EGL_RENDERABLE_TYPE => *value = EGL_OPENGL_ES_BIT | EGL_OPENGL_ES2_BIT,
+        EGL_RENDERABLE_TYPE => *value = EGL_OPENGL_ES_BIT | EGL_OPENGL_ES2_BIT | EGL_OPENGL_BIT,
         EGL_NATIVE_VISUAL_ID => *value = x11_default_visual_id(),
         _ => *value = 0,
     }
@@ -391,25 +393,44 @@ pub unsafe fn egl_create_window_surface(
     };
 
     #[cfg(all(feature = "std", target_os = "linux"))]
-    let dri3_surface = if win != 0 {
-        // DRI3 first: zero-copy GEM buffer sharing + Present flips.
-        volt_gpu::wsi::dri3::Dri3Surface::new(win as u32, width, height)
-    } else {
-        None
-    };
-
-    #[cfg(all(feature = "std", target_os = "linux"))]
-    let x11_surface = if win != 0 && dri3_surface.is_none() {
-        let dpy_ptr = native_display_ptr() as *mut volt_gpu::wsi::x11::Display;
-        match unsafe { X11ShmSurface::new(dpy_ptr, win as u64, width, height) } {
-            Ok(s) => Some(s),
-            Err(_) => {
-                set_egl_error(EGL_BAD_ALLOC);
-                return EGL_NO_SURFACE;
+    let (wayland_surface, dri3_surface, x11_surface) = if win != 0 {
+        match current_native_platform() {
+            NativePlatform::Wayland => {
+                let dpy_ptr = native_display_ptr();
+                let wl_win = win as *mut volt_gpu::wsi::wayland::WlEglWindow;
+                match unsafe { volt_gpu::wsi::wayland::WaylandShmSurface::new(dpy_ptr, wl_win) } {
+                    Ok(wl) => {
+                        let (w, h) = wl.dimensions();
+                        width = w;
+                        height = h;
+                        (Some(wl), None, None)
+                    }
+                    Err(_) => {
+                        set_egl_error(EGL_BAD_ALLOC);
+                        return EGL_NO_SURFACE;
+                    }
+                }
+            }
+            NativePlatform::X11 | NativePlatform::None => {
+                // DRI3 first: zero-copy GEM buffer sharing + Present flips.
+                let dri3 = volt_gpu::wsi::dri3::Dri3Surface::new(win as u32, width, height);
+                let x11 = if dri3.is_none() {
+                    let dpy_ptr = native_display_ptr() as *mut volt_gpu::wsi::x11::Display;
+                    match unsafe { X11ShmSurface::new(dpy_ptr, win as u64, width, height) } {
+                        Ok(s) => Some(s),
+                        Err(_) => {
+                            set_egl_error(EGL_BAD_ALLOC);
+                            return EGL_NO_SURFACE;
+                        }
+                    }
+                } else {
+                    None
+                };
+                (None, dri3, x11)
             }
         }
     } else {
-        None
+        (None, None, None)
     };
 
     let surface_state = Arc::new(Mutex::new(EglSurfaceState {
@@ -428,6 +449,8 @@ pub unsafe fn egl_create_window_surface(
         x11_surface,
         #[cfg(all(feature = "std", target_os = "linux"))]
         dri3_surface,
+        #[cfg(all(feature = "std", target_os = "linux"))]
+        wayland_surface,
         #[cfg(not(target_os = "linux"))]
         sw_surface: volt_gpu::wsi::sw::SoftwareSurface::new(width, height),
     }));
@@ -512,6 +535,8 @@ pub unsafe fn egl_create_native_window_surface(
         x11_surface,
         #[cfg(all(feature = "std", target_os = "linux"))]
         dri3_surface,
+        #[cfg(all(feature = "std", target_os = "linux"))]
+        wayland_surface: None,
         #[cfg(not(target_os = "linux"))]
         sw_surface: volt_gpu::wsi::sw::SoftwareSurface::new(width, height),
     }));
@@ -818,6 +843,44 @@ pub unsafe fn egl_swap_buffers(_dpy: EGLDisplay, surface: EGLSurface) -> EGLBool
                         .push(volt_gpu::hal::Cmd::BindAttachments {
                             color: s.hal_fallback_color_image,
                             depth: depth_cid,
+                            stencil: None,
+                        });
+                }
+            } else if let Some(ref mut wl) = s.wayland_surface {
+                if let Some(c_id) = fallback_cid
+                    && let Some(img) = ctx.hal_device.image(c_id)
+                {
+                    unsafe {
+                        wl.present(img.slice(), img.row_pitch as usize);
+                    }
+                }
+                let (new_w, new_h) = wl.dimensions();
+                if new_w != s.width || new_h != s.height {
+                    s.width = new_w;
+                    s.height = new_h;
+                    if let Some(old_c) = s.hal_color_image.take() {
+                        ctx.hal_device.destroy_image(old_c);
+                    }
+                    if let Some(old_d) = s.hal_depth_image.take() {
+                        ctx.hal_device.destroy_image(old_d);
+                    }
+                    let c_id = ctx.hal_device.create_image(
+                        volt_gpu::hal::Format::B8G8R8A8Unorm,
+                        new_w,
+                        new_h,
+                    );
+                    let d_id =
+                        ctx.hal_device
+                            .create_image(volt_gpu::hal::Format::D32Sfloat, new_w, new_h);
+                    s.hal_color_image = Some(c_id);
+                    s.hal_fallback_color_image = Some(c_id);
+                    s.hal_depth_image = Some(d_id);
+                    ctx.color_image = Some(c_id);
+                    ctx.depth_image = Some(d_id);
+                    ctx.command_buffer
+                        .push(volt_gpu::hal::Cmd::BindAttachments {
+                            color: Some(c_id),
+                            depth: Some(d_id),
                             stencil: None,
                         });
                 }

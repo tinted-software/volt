@@ -303,7 +303,7 @@ impl GlContext {
             light_model_ambient: [0.2, 0.2, 0.2, 1.0],
             viewport: (0, 0, 1280, 720),
             scissor: (0, 0, 1280, 720),
-            clear_color: [0.4, 0.6, 0.9, 1.0],
+            clear_color: [0.0, 0.0, 0.0, 0.0],
             clear_depth: 1.0,
             clear_stencil: 0,
             color_mask: (true, true, true, true),
@@ -324,7 +324,26 @@ impl GlContext {
             active_display_list: None,
             display_list_mode: GL_COMPILE,
             error: GL_NO_ERROR,
-            hal_device: crate::hal::Device::new(),
+            hal_device: {
+                #[cfg(all(
+                    feature = "std",
+                    feature = "wsi",
+                    feature = "amdgpu",
+                    target_os = "linux"
+                ))]
+                {
+                    crate::wsi::amdgpu_drm::new_hal_device_from_env()
+                }
+                #[cfg(not(all(
+                    feature = "std",
+                    feature = "wsi",
+                    feature = "amdgpu",
+                    target_os = "linux"
+                )))]
+                {
+                    crate::hal::Device::new()
+                }
+            },
             command_buffer: crate::hal::CommandBuffer::default(),
             color_image: None,
             depth_image: None,
@@ -671,6 +690,27 @@ impl GlContext {
                     out.push(b3);
                 }
                 (vertices, Some(alloc::borrow::Cow::Owned(out)))
+            } else if mode == GL_QUAD_STRIP && indices.is_none() {
+                let pairs = vertices.len() / 2;
+                let mut inds = Vec::with_capacity(pairs.saturating_sub(1) * 6);
+                for q in 0..pairs.saturating_sub(1) as u32 {
+                    let b = q * 2;
+                    inds.push(b);
+                    inds.push(b + 1);
+                    inds.push(b + 3);
+                    inds.push(b);
+                    inds.push(b + 3);
+                    inds.push(b + 2);
+                }
+                (vertices, Some(alloc::borrow::Cow::Owned(inds)))
+            } else if mode == GL_POLYGON && indices.is_none() {
+                let mut inds = Vec::with_capacity(vertices.len().saturating_sub(2) * 3);
+                for i in 1..vertices.len().saturating_sub(1) as u32 {
+                    inds.push(0);
+                    inds.push(i);
+                    inds.push(i + 1);
+                }
+                (vertices, Some(alloc::borrow::Cow::Owned(inds)))
             } else if let Some(inds) = indices {
                 (vertices, Some(alloc::borrow::Cow::Borrowed(inds)))
             } else {
@@ -687,20 +727,22 @@ impl GlContext {
             let p = glam::Vec4::new(v.position[0], v.position[1], v.position[2], 1.0);
             let clip = mvp.mul_vec4(p);
 
-            // In GLES 1.1, lighting & color material are applied per vertex on CPU
-            let mut color = v.color;
+            // In GLES 1.1 / GL 1.x, lighting & color material are applied per vertex on CPU.
+            let mut color = if self.lighting_enabled && !self.color_material_enabled {
+                self.material_ambient_diffuse
+            } else {
+                v.color
+            };
             if self.lighting_enabled {
                 let mut lit_rgb = [
                     self.light_model_ambient[0] * color[0],
                     self.light_model_ambient[1] * color[1],
                     self.light_model_ambient[2] * color[2],
                 ];
-                let norm = glam::Vec3::new(v.normal[0], v.normal[1], v.normal[2]);
-                let norm = if self.normalize_enabled {
-                    norm.normalize_or_zero()
-                } else {
-                    norm
-                };
+                let normal_mat = glam::Mat3::from_mat4(mv);
+                let norm = normal_mat
+                    .mul_vec3(glam::Vec3::new(v.normal[0], v.normal[1], v.normal[2]))
+                    .normalize_or_zero();
 
                 for i in 0..8 {
                     if self.lights_enabled[i] {
@@ -890,6 +932,9 @@ impl GlContext {
                 }
                 DisplayListOp::Color4f(r, g, b, a) => {
                     self.current_color = [r, g, b, a];
+                }
+                DisplayListOp::MaterialAmbientDiffuse(c) => {
+                    self.material_ambient_diffuse = c;
                 }
                 DisplayListOp::Normal3f(x, y, z) => {
                     self.current_normal = [x, y, z];

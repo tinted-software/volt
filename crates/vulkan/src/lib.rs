@@ -129,6 +129,24 @@ pub unsafe extern "C" fn vk_icdGetInstanceProcAddr(
         b"vkDestroyInstance" => Some(core::mem::transmute(
             vkDestroyInstance as *const () as usize,
         )),
+        b"vkEnumerateInstanceExtensionProperties" => Some(core::mem::transmute(
+            vkEnumerateInstanceExtensionProperties as *const () as usize,
+        )),
+        b"vkEnumerateInstanceVersion" => Some(core::mem::transmute(
+            vkEnumerateInstanceVersion as *const () as usize,
+        )),
+        b"vkEnumerateDeviceExtensionProperties" => Some(core::mem::transmute(
+            vkEnumerateDeviceExtensionProperties as *const () as usize,
+        )),
+        b"vkGetPhysicalDeviceFormatProperties" => Some(core::mem::transmute(
+            vkGetPhysicalDeviceFormatProperties as *const () as usize,
+        )),
+        b"vkGetPhysicalDeviceImageFormatProperties" => Some(core::mem::transmute(
+            vkGetPhysicalDeviceImageFormatProperties as *const () as usize,
+        )),
+        b"vkGetPhysicalDeviceSparseImageFormatProperties" => Some(core::mem::transmute(
+            vkGetPhysicalDeviceSparseImageFormatProperties as *const () as usize,
+        )),
         b"vkEnumeratePhysicalDevices" => Some(core::mem::transmute(
             vkEnumeratePhysicalDevices as *const () as usize,
         )),
@@ -304,6 +322,110 @@ fn create_instance_inner() -> Box<Instance> {
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn vkEnumerateInstanceExtensionProperties(
+    _pLayerName: *const c_char,
+    pPropertyCount: *mut u32,
+    _pProperties: *mut c_void,
+) -> VkResult {
+    if !pPropertyCount.is_null() {
+        *pPropertyCount = 0;
+    }
+    VkResult::VK_SUCCESS
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vkEnumerateInstanceVersion(pApiVersion: *mut u32) -> VkResult {
+    if !pApiVersion.is_null() {
+        *pApiVersion = 1 << 22; // VK_MAKE_VERSION(1, 0, 0)
+    }
+    VkResult::VK_SUCCESS
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vkEnumerateDeviceExtensionProperties(
+    _physicalDevice: VkPhysicalDevice,
+    _pLayerName: *const c_char,
+    pPropertyCount: *mut u32,
+    _pProperties: *mut c_void,
+) -> VkResult {
+    if !pPropertyCount.is_null() {
+        *pPropertyCount = 0;
+    }
+    VkResult::VK_SUCCESS
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct VkFormatProperties {
+    pub linearTilingFeatures: u32,
+    pub optimalTilingFeatures: u32,
+    pub bufferFeatures: u32,
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vkGetPhysicalDeviceFormatProperties(
+    _physicalDevice: VkPhysicalDevice,
+    _format: u32,
+    pFormatProperties: *mut VkFormatProperties,
+) {
+    if !pFormatProperties.is_null() {
+        *pFormatProperties = VkFormatProperties::default();
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct VkImageFormatProperties {
+    pub maxExtent: VkExtent3D,
+    pub maxMipLevels: u32,
+    pub maxArrayLayers: u32,
+    pub sampleCounts: u32,
+    pub maxResourceSize: u64,
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vkGetPhysicalDeviceImageFormatProperties(
+    _physicalDevice: VkPhysicalDevice,
+    _format: u32,
+    _imageType: u32,
+    _tiling: u32,
+    _usage: u32,
+    _flags: u32,
+    pImageFormatProperties: *mut VkImageFormatProperties,
+) -> VkResult {
+    if !pImageFormatProperties.is_null() {
+        *pImageFormatProperties = VkImageFormatProperties {
+            maxExtent: VkExtent3D {
+                width: 16384,
+                height: 16384,
+                depth: 1,
+            },
+            maxMipLevels: 1,
+            maxArrayLayers: 1,
+            sampleCounts: 1,
+            maxResourceSize: 1u64 << 30,
+        };
+    }
+    VkResult::VK_SUCCESS
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vkGetPhysicalDeviceSparseImageFormatProperties(
+    _physicalDevice: VkPhysicalDevice,
+    _format: u32,
+    _imageType: u32,
+    _samples: u32,
+    _usage: u32,
+    _tiling: u32,
+    pPropertyCount: *mut u32,
+    _pProperties: *mut c_void,
+) {
+    if !pPropertyCount.is_null() {
+        *pPropertyCount = 0;
+    }
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn vkCreateInstance(
     _pCreateInfo: *const VkInstanceCreateInfo,
     _pAllocator: *const c_void,
@@ -448,9 +570,14 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceMemoryProperties(
 
 /// Builds a new device. Safe to call; ownership stays with the caller.
 fn create_device_inner() -> Box<Device> {
+    #[cfg(all(feature = "std", feature = "amdgpu", target_os = "linux"))]
+    let hal = volt_gpu::wsi::amdgpu_drm::new_hal_device_from_env();
+    #[cfg(not(all(feature = "std", feature = "amdgpu", target_os = "linux")))]
+    let hal = HalDevice::new();
+
     let mut dev = Box::new(Device {
         loader_magic: ICD_LOADER_MAGIC,
-        hal: HalDevice::new(),
+        hal,
         queue: Queue {
             loader_magic: ICD_LOADER_MAGIC,
             device: ptr::null_mut(),
@@ -1651,10 +1778,11 @@ mod tests {
             let img_binding = device_box.images.get(&image).expect("image binding");
             let hal_img = device_box.hal.image(img_binding.hal_id).expect("hal image");
             // Check first pixel RGBA values (0.25 * 255.0 = 63.75 -> round to 64, 0.5 * 255.0 = 127.5 -> round to 128, 0.75 * 255.0 = 191.25 -> round to 191, 1.0 * 255 = 255)
-            assert_eq!(hal_img.data[0], 64);
-            assert_eq!(hal_img.data[1], 128);
-            assert_eq!(hal_img.data[2], 191);
-            assert_eq!(hal_img.data[3], 255);
+            let px = hal_img.slice();
+            assert_eq!(px[0], 64);
+            assert_eq!(px[1], 128);
+            assert_eq!(px[2], 191);
+            assert_eq!(px[3], 255);
 
             vkDestroyFramebuffer(device, framebuffer, ptr::null());
             vkDestroyRenderPass(device, render_pass, ptr::null());

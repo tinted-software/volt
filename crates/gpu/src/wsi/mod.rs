@@ -9,6 +9,8 @@ pub mod amdgpu_drm;
 #[cfg(all(feature = "std", target_os = "linux"))]
 pub mod dri3;
 #[cfg(all(feature = "std", target_os = "linux"))]
+pub mod wayland;
+#[cfg(all(feature = "std", target_os = "linux"))]
 pub mod x11;
 
 #[cfg(target_os = "linux")]

@@ -115,11 +115,30 @@ impl AmdgpuTransport for DrmAmdgpuTransport {
     }
 }
 
+/// Returns `true` when hardware AMDGPU acceleration is requested via
+/// `VOLT_AMDGPU=1` or `VANTAGE_AMDGPU=1`.
+pub fn is_amdgpu_env_enabled() -> bool {
+    std::env::var("VOLT_AMDGPU")
+        .or_else(|_| std::env::var("VANTAGE_AMDGPU"))
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}
+
 /// Probe and construct a `volt-hal` device with AMDGPU hardware acceleration when available.
 pub fn new_hal_device() -> crate::hal::Device {
     match DrmAmdgpuTransport::probe() {
         Ok(transport) => crate::hal::Device::with_amdgpu(Box::new(transport)),
         Err(_) => crate::hal::Device::new(),
+    }
+}
+
+/// Construct a `volt-hal` device with AMDGPU acceleration if `VOLT_AMDGPU=1`
+/// (or `VANTAGE_AMDGPU=1`) is set, otherwise return a software device.
+pub fn new_hal_device_from_env() -> crate::hal::Device {
+    if is_amdgpu_env_enabled() {
+        new_hal_device()
+    } else {
+        crate::hal::Device::new()
     }
 }
 
@@ -162,4 +181,131 @@ fn select_render_node() -> Result<DrmDevice, DrmError> {
     }
 
     Err(DrmError::NoDevice)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hal::{Cmd, CommandBuffer, Device, Format, HwBackend, Pipeline};
+    use crate::raster::{FragState, Vertex, gl};
+
+    fn render_triangle(dev: &mut Device, w: u32, h: u32) -> Vec<u8> {
+        let color = dev.create_image(Format::B8G8R8A8Unorm, w, h);
+        let pipe = Pipeline {
+            topology: 4, // GL_TRIANGLES
+            cull_mode: 0,
+            front_face_ccw: true,
+            blend_enabled: false,
+            src_factor: gl::ONE,
+            dst_factor: gl::ZERO,
+            depth_test: false,
+            depth_write: false,
+            depth_func: gl::LESS,
+            color_mask: 0xF,
+        };
+        let verts = vec![
+            Vertex {
+                pos: [0.0, 0.75, 0.0, 1.0],
+                color: [1.0, 0.0, 0.0, 1.0],
+                tex0: [0.0, 0.0],
+                tex1: [0.0, 0.0],
+                fog: 0.0,
+                _pad: 0.0,
+            },
+            Vertex {
+                pos: [-0.75, -0.75, 0.0, 1.0],
+                color: [0.0, 1.0, 0.0, 1.0],
+                tex0: [0.0, 0.0],
+                tex1: [0.0, 0.0],
+                fog: 0.0,
+                _pad: 0.0,
+            },
+            Vertex {
+                pos: [0.75, -0.75, 0.0, 1.0],
+                color: [0.0, 0.0, 1.0, 1.0],
+                tex0: [0.0, 0.0],
+                tex1: [0.0, 0.0],
+                fog: 0.0,
+                _pad: 0.0,
+            },
+        ];
+
+        let mut cmd = CommandBuffer::default();
+        cmd.push(Cmd::BindAttachments {
+            color: Some(color),
+            depth: None,
+            stencil: None,
+        });
+        cmd.push(Cmd::SetViewport { x: 0, y: 0, w, h });
+        cmd.push(Cmd::SetScissor(None));
+        cmd.push(Cmd::SetFragState(Box::new(FragState::default())));
+        cmd.push(Cmd::ClearAttachments {
+            color: [0.0, 0.0, 0.0, 1.0],
+            depth: 1.0,
+            stencil: 0,
+            mask: 1,
+        });
+        cmd.push(Cmd::DrawMesh {
+            vertices: verts,
+            indices: None,
+            pipeline: pipe,
+        });
+        dev.submit(&cmd);
+
+        let rb = dev.create_buffer((w * h * 4) as u64);
+        let mut read_cmd = CommandBuffer::default();
+        read_cmd.push(Cmd::CopyImageToBuffer {
+            src: color,
+            dst: rb,
+        });
+        dev.submit(&read_cmd);
+        dev.buffer(rb).unwrap().data.clone()
+    }
+
+    #[test]
+    fn real_amdgpu_triangle_matches_software_rasterizer() {
+        let Ok(transport) = DrmAmdgpuTransport::probe() else {
+            eprintln!(
+                "skipping real_amdgpu_triangle_matches_software_rasterizer: no AMDGPU device"
+            );
+            return;
+        };
+        let mut hw_dev = Device::with_amdgpu(Box::new(transport));
+        assert!(
+            matches!(hw_dev.hw, HwBackend::Amdgpu(_)),
+            "AMDGPU driver failed to initialize on probed hardware"
+        );
+        let mut sw_dev = Device::new();
+
+        let (w, h) = (64, 64);
+        let hw_pixels = render_triangle(&mut hw_dev, w, h);
+        let sw_pixels = render_triangle(&mut sw_dev, w, h);
+
+        let hw_nonzero = hw_pixels
+            .chunks_exact(4)
+            .filter(|p| p[0] > 0 || p[1] > 0 || p[2] > 0)
+            .count();
+        let sw_nonzero = sw_pixels
+            .chunks_exact(4)
+            .filter(|p| p[0] > 0 || p[1] > 0 || p[2] > 0)
+            .count();
+        eprintln!("hw_nonzero={hw_nonzero}, sw_nonzero={sw_nonzero}");
+        assert!(
+            hw_nonzero > 100,
+            "expected hardware to render triangle pixels, got {hw_nonzero}"
+        );
+
+        // Compare interior pixels (allow small tolerance on edges/rounding).
+        let center_idx = ((h / 2) * w + (w / 2)) as usize * 4;
+        let hw_c = &hw_pixels[center_idx..center_idx + 4];
+        let sw_c = &sw_pixels[center_idx..center_idx + 4];
+        eprintln!("center hw={hw_c:?} sw={sw_c:?}");
+        for ch in 0..3 {
+            let diff = hw_c[ch].abs_diff(sw_c[ch]);
+            assert!(
+                diff <= 8,
+                "center pixel channel {ch} mismatch: hw={hw_c:?} vs sw={sw_c:?}"
+            );
+        }
+    }
 }
