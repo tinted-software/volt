@@ -9,6 +9,40 @@ use super::regs::*;
 use crate::raster::gl;
 use crate::shader::amdgcn::{PS_USER_SGPRS, PsConstants, VS_PARAM_EXPORTS, VS_USER_SGPRS};
 
+/// CB blend factors as `(GL enum -> hardware value)`.
+pub fn blend_factor(gl_factor: u32) -> u32 {
+    match gl_factor {
+        gl::ZERO => 0,
+        gl::ONE => 1,
+        gl::SRC_COLOR => 2,
+        gl::ONE_MINUS_SRC_COLOR => 3,
+        gl::SRC_ALPHA => 4,
+        gl::ONE_MINUS_SRC_ALPHA => 5,
+        gl::DST_ALPHA => 6,
+        gl::ONE_MINUS_DST_ALPHA => 7,
+        gl::DST_COLOR => 8,
+        gl::ONE_MINUS_DST_COLOR => 9,
+        gl::SRC_ALPHA_SATURATE => 10,
+        gl::CONSTANT_COLOR | gl::CONSTANT_ALPHA => 13,
+        gl::ONE_MINUS_CONSTANT_COLOR | gl::ONE_MINUS_CONSTANT_ALPHA => 14,
+        _ => 1,
+    }
+}
+
+/// Depth comparison (`GL enum -> DB_DEPTH_CONTROL.ZFUNC`).
+pub fn depth_func(gl_func: u32) -> u32 {
+    match gl_func {
+        gl::NEVER => 0,
+        gl::LESS => 1,
+        gl::EQUAL => 2,
+        gl::LEQUAL => 3,
+        gl::GREATER => 4,
+        gl::NOTEQUAL => 5,
+        gl::GEQUAL => 6,
+        _ => 7,
+    }
+}
+
 /// GCR_CNTL bitmask: invalidate and write back all GL2/GL1/vector/scalar/
 /// instruction caches across the chip.
 pub const GCR_CNTL_INVALIDATE_ALL: u32 = (1 << 0)   // GL2_INV

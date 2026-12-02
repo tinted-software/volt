@@ -654,6 +654,7 @@ dependencies = [
  "spin",
  "volt-compiler",
  "volt-gpu",
+ "volt-hw",
  "winnow-args",
  "zrip",
 ]
@@ -683,7 +684,12 @@ dependencies = [
  "smallvec",
  "spin",
  "volt-compiler",
+ "volt-hw",
 ]
+
+[[package]]
+name = "volt-hw"
+version = "0.1.0"
 
 [[package]]
 name = "volt-vulkan"

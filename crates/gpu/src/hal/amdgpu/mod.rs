@@ -7,9 +7,10 @@
 #![allow(dead_code)]
 
 pub mod pm4;
-pub mod regs;
 pub mod state;
+pub use volt_hw::amdgpu::regs;
 
+use crate::hal::amdgpu::pm4::Pm4Sink;
 use crate::shader::amdgcn::{self, PsConstants, PsKey};
 use alloc::boxed::Box;
 use alloc::vec::Vec;

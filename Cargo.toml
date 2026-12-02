@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/hw",
     "crates/compiler",
     "crates/gpu",
     "crates/gl",
@@ -15,6 +16,7 @@ edition = "2024"
 license = "Apache-2.0"
 
 [workspace.dependencies]
+volt-hw = { version = "0.1.0", path = "crates/hw" }
 volt-compiler = { version = "0.1.0", path = "crates/compiler" }
 volt-gpu = { version = "0.1.0", path = "crates/gpu" }
 pliron = { version = "0.20.0", default-features = false }

@@ -15,13 +15,20 @@ pub use crate::raster::{
     FragFn, FragState, RasterState, SampledTexture, Targets, Varyings, Vertex,
 };
 
+pub mod backend;
 pub mod surface;
+pub use backend::{DrawParams, HwBackend};
 pub use surface::{NullSurface, PixelFormat, Surface};
 
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu;
 #[cfg(feature = "amdgpu")]
 pub use amdgpu::*;
+
+#[cfg(feature = "virtio")]
+pub mod virtio;
+#[cfg(feature = "virtio")]
+pub use virtio::*;
 
 use alloc::vec::Vec;
 use hashbrown::HashMap;
@@ -314,9 +321,8 @@ pub struct Device {
     pub stencil_attachment: Option<ImageId>,
     next_id: u32,
     pub queue: Queue,
-    /// AMD GPU hardware execution driver (opt-in via VANTAGE_AMDGPU=1).
-    #[cfg(feature = "amdgpu")]
-    pub hw: Option<crate::hal::amdgpu::AmdgpuHardwareDriver>,
+    /// Static-dispatch hardware execution backend (software by default).
+    pub hw: HwBackend,
 }
 
 impl Default for Device {
@@ -337,8 +343,7 @@ impl Device {
             stencil_attachment: None,
             next_id: 1,
             queue: Queue,
-            #[cfg(feature = "amdgpu")]
-            hw: None,
+            hw: HwBackend::Software,
         }
     }
 
@@ -347,7 +352,20 @@ impl Device {
         transport: alloc::boxed::Box<dyn crate::hal::amdgpu::AmdgpuTransport>,
     ) -> Self {
         let mut dev = Self::new();
-        dev.hw = crate::hal::amdgpu::AmdgpuHardwareDriver::from_transport(transport).ok();
+        if let Ok(hw) = crate::hal::amdgpu::AmdgpuHardwareDriver::from_transport(transport) {
+            dev.hw = HwBackend::Amdgpu(alloc::boxed::Box::new(hw));
+        }
+        dev
+    }
+
+    #[cfg(feature = "virtio")]
+    pub fn with_virtio(
+        transport: alloc::boxed::Box<dyn crate::hal::virtio::VirtioGpuTransport>,
+    ) -> Self {
+        let mut dev = Self::new();
+        dev.hw = HwBackend::Virtio(crate::hal::virtio::VirtioGpuDriver::from_transport(
+            transport,
+        ));
         dev
     }
 
@@ -370,30 +388,19 @@ impl Device {
 
     pub fn create_image(&mut self, format: Format, width: u32, height: u32) -> ImageId {
         let id = ImageId(self.alloc_id());
-        #[cfg(feature = "amdgpu")]
-        if let Some(hw) = self.hw.as_mut()
-            && format.is_color()
-        {
-            let unaligned_pitch = width * format.bytes_per_pixel();
-            let pitch = (unaligned_pitch + 255) & !255;
-            let size = (pitch as u64) * (height as u64);
-            if let Ok(bo) = hw.alloc_gtt(size) {
-                let ptr = bo.cpu_ptr();
-                let len = bo.size() as usize;
-                hw.image_bos.insert(id, bo);
-                self.images.insert(
-                    id,
-                    Image {
-                        format,
-                        width,
-                        height,
-                        row_pitch: pitch,
-                        data: alloc::vec![],
-                        ext: Some(ExtMem { ptr, len }),
-                    },
-                );
-                return id;
-            }
+        if let Some((pitch, ext)) = self.hw.alloc_color_image(id, format, width, height) {
+            self.images.insert(
+                id,
+                Image {
+                    format,
+                    width,
+                    height,
+                    row_pitch: pitch,
+                    data: alloc::vec![],
+                    ext: Some(ext),
+                },
+            );
+            return id;
         }
         self.images.insert(id, Image::new(format, width, height));
         id
@@ -461,11 +468,7 @@ impl Device {
     }
 
     pub fn destroy_image(&mut self, id: ImageId) {
-        #[cfg(feature = "amdgpu")]
-        if let Some(hw) = self.hw.as_mut() {
-            let _ = hw.flush();
-            hw.image_bos.remove(&id);
-        }
+        self.hw.destroy_image(id);
         self.images.remove(&id);
     }
 
@@ -522,10 +525,7 @@ impl Queue {
                     size,
                     value,
                 } => {
-                    #[cfg(feature = "amdgpu")]
-                    if let Some(hw) = dev.hw.as_mut() {
-                        let _ = hw.flush();
-                    }
+                    dev.hw.flush();
                     if let Some(b) = dev.buffer_mut(*dst) {
                         let start = (*offset as usize).min(b.data.len());
                         let end = (start + *size as usize).min(b.data.len());
@@ -533,10 +533,7 @@ impl Queue {
                     }
                 }
                 CopyBufferToImage { src, dst, extent } => {
-                    #[cfg(feature = "amdgpu")]
-                    if let Some(hw) = dev.hw.as_mut() {
-                        let _ = hw.flush();
-                    }
+                    dev.hw.flush();
                     let Some(sb) = dev.buffers.remove(src) else {
                         continue;
                     };
@@ -561,10 +558,7 @@ impl Queue {
                     dev.buffers.insert(*src, sb);
                 }
                 CopyImageToBuffer { src, dst } => {
-                    #[cfg(feature = "amdgpu")]
-                    if let Some(hw) = dev.hw.as_mut() {
-                        let _ = hw.flush();
-                    }
+                    dev.hw.flush();
                     let Some(im) = dev.images.get(src) else {
                         continue;
                     };
@@ -626,10 +620,7 @@ impl Queue {
                     stencil,
                     mask,
                 } => {
-                    #[cfg(feature = "amdgpu")]
-                    if let Some(hw) = dev.hw.as_mut() {
-                        let _ = hw.flush();
-                    }
+                    dev.hw.flush();
                     if mask & 1 != 0
                         && let Some(im) = color_target.and_then(|id| dev.image_mut(id))
                     {
@@ -703,10 +694,7 @@ impl Queue {
         }
 
         // Flush any remaining batched GPU commands before returning.
-        #[cfg(feature = "amdgpu")]
-        if let Some(hw) = dev.hw.as_mut() {
-            let _ = hw.flush();
-        }
+        dev.hw.flush();
     }
 }
 
@@ -829,39 +817,23 @@ fn execute_draw(
     };
 
     // Attempt GPU hardware execution first.
-    #[cfg(feature = "amdgpu")]
-    if let Some(ref mut hw) = dev.hw {
-        if let Some(ps_key) = hw.can_draw(color_id, &pipe, frag_state) {
-            let (w, h, pitch, is_bgra) = {
-                let im = dev.images.get(&c_id).unwrap();
-                (
-                    im.width,
-                    im.height,
-                    im.row_pitch,
-                    im.format == Format::B8G8R8A8Unorm,
-                )
-            };
-            if hw
-                .record_draw(
-                    c_id,
-                    &pipe,
-                    v_sub,
-                    indices_vec.as_deref(),
-                    viewport,
-                    scissor,
-                    frag_state,
-                    &ps_key,
-                    w,
-                    h,
-                    pitch,
-                    is_bgra,
-                )
-                .is_ok()
-            {
-                return;
-            }
+    if let Some(im) = dev.images.get(&c_id) {
+        let params = DrawParams {
+            color_id: c_id,
+            pipeline: &pipe,
+            vertices: v_sub,
+            indices: indices_vec.as_deref(),
+            viewport,
+            scissor,
+            frag_state,
+            width: im.width,
+            height: im.height,
+            pitch: im.row_pitch,
+            is_bgra: im.format == Format::B8G8R8A8Unorm,
+        };
+        if dev.hw.try_draw(&params) {
+            return;
         }
-        let _ = hw.flush();
     }
 
     // Construct raster state for CPU fallback
@@ -980,39 +952,23 @@ fn execute_draw_mesh(
     };
 
     // Attempt GPU hardware execution first.
-    #[cfg(feature = "amdgpu")]
-    if let Some(ref mut hw) = dev.hw {
-        if let Some(ps_key) = hw.can_draw(color_id, pipe, frag_state) {
-            let (w, h, pitch, is_bgra) = {
-                let im = dev.images.get(&c_id).unwrap();
-                (
-                    im.width,
-                    im.height,
-                    im.row_pitch,
-                    im.format == Format::B8G8R8A8Unorm,
-                )
-            };
-            if hw
-                .record_draw(
-                    c_id,
-                    pipe,
-                    vertices,
-                    indices_opt,
-                    viewport,
-                    scissor,
-                    frag_state,
-                    &ps_key,
-                    w,
-                    h,
-                    pitch,
-                    is_bgra,
-                )
-                .is_ok()
-            {
-                return;
-            }
+    if let Some(im) = dev.images.get(&c_id) {
+        let params = DrawParams {
+            color_id: c_id,
+            pipeline: pipe,
+            vertices,
+            indices: indices_opt,
+            viewport,
+            scissor,
+            frag_state,
+            width: im.width,
+            height: im.height,
+            pitch: im.row_pitch,
+            is_bgra: im.format == Format::B8G8R8A8Unorm,
+        };
+        if dev.hw.try_draw(&params) {
+            return;
         }
-        let _ = hw.flush();
     }
 
     let raster_state = RasterState {

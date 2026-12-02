@@ -4,6 +4,7 @@ set -euo pipefail
 TARGET="aarch64-unknown-none"
 
 BAREMETAL_CRATES=(
+  "volt-hw"
   "volt-compiler"
   "volt-gpu"
   "volt-emulator"
@@ -22,8 +23,8 @@ done
 echo "==> Checking volt-compiler ($TARGET, --no-default-features --features aarch64)"
 cargo check -p volt-compiler --target "$TARGET" --no-default-features --features aarch64
 
-echo "==> Checking volt-gpu ($TARGET, --no-default-features --features gles)"
-cargo check -p volt-gpu --target "$TARGET" --no-default-features --features gles
+echo "==> Checking volt-gpu ($TARGET, --no-default-features --features gles,virtio)"
+cargo check -p volt-gpu --target "$TARGET" --no-default-features --features gles,virtio
 
 echo "==> Building volt-baremetal ($TARGET, release)"
 (cd crates/baremetal && cargo build --release)

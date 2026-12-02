@@ -1,0 +1,11 @@
+[package]
+name = "volt-hw"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-dependency no_std hardware register, packet, and wire-protocol definitions for Volt (Linux/FreeBSD/XNU/bare-metal)"
+
+[dependencies]
+
+[lints]
+workspace = true

@@ -18,8 +18,8 @@ pub mod gles;
 pub mod wsi;
 
 pub use hal::{
-    Buffer, BufferId, Cmd, CommandBuffer, DescriptorSet, DescriptorSetId, Device, Format, Image,
-    ImageId, IndexType, Instance, Limits, NullSurface, PhysicalDevice, Pipeline, PipelineId,
-    PixelFormat, Queue, Surface,
+    Buffer, BufferId, Cmd, CommandBuffer, DescriptorSet, DescriptorSetId, Device, DrawParams,
+    Format, HwBackend, Image, ImageId, IndexType, Instance, Limits, NullSurface, PhysicalDevice,
+    Pipeline, PipelineId, PixelFormat, Queue, Surface,
 };
 pub use raster::{FragFn, FragState, RasterState, SampledTexture, Targets, Varyings, Vertex};

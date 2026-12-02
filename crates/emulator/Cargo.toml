@@ -7,6 +7,7 @@ description = "Pure-Rust AArch64 system and user-mode dynamic binary translator 
 default-run = "volt-aarch64"
 
 [dependencies]
+volt-hw.workspace = true
 volt-compiler = { workspace = true, default-features = false, features = ["aarch64", "x86_64"] }
 volt-gpu = { workspace = true, default-features = false }
 hashbrown.workspace = true

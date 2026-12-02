@@ -8,7 +8,8 @@ description = "Pure-Rust software/AMDGPU rasterizer, HAL, DRM, WSI, and GLES 1.1
 [features]
 default = []
 std = ["dep:libloading"]
-amdgpu = ["dep:volt-compiler"]
+amdgpu = ["dep:volt-compiler", "dep:volt-hw"]
+virtio = ["dep:volt-hw"]
 drm = []
 wsi = ["drm", "dep:spin", "dep:libc"]
 gles = ["dep:glam", "dep:spin"]
@@ -18,6 +19,7 @@ bytemuck.workspace = true
 hashbrown.workspace = true
 libm.workspace = true
 smallvec.workspace = true
+volt-hw = { workspace = true, optional = true }
 glam = { workspace = true, optional = true }
 spin = { workspace = true, optional = true }
 volt-compiler = { workspace = true, default-features = false, optional = true }
