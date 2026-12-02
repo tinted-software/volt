@@ -6,7 +6,7 @@
 
 use core::ffi::{c_char, c_void};
 
-pub const ICD_LOADER_MAGIC: usize = 0x01FACDE4;
+pub const ICD_LOADER_MAGIC: usize = 0x01CDC0DE;
 pub const VANTAGE_VENDOR_ID: u32 = 0x10006;
 pub const VANTAGE_DEVICE_ID: u32 = 0x0001;
 
@@ -73,6 +73,9 @@ pub enum VkResult {
     VK_ERROR_TOO_MANY_OBJECTS = -10,
     VK_ERROR_FORMAT_NOT_SUPPORTED = -11,
     VK_ERROR_UNKNOWN = -13,
+    VK_ERROR_SURFACE_LOST_KHR = -1000000000,
+    VK_SUBOPTIMAL_KHR = 1000001003,
+    VK_ERROR_OUT_OF_DATE_KHR = -1000001004,
 }
 
 #[repr(i32)]
@@ -110,6 +113,11 @@ pub enum VkStructureType {
     VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO = 41,
     VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO = 42,
     VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO = 43,
+    VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR = 1000001000,
+    VK_STRUCTURE_TYPE_PRESENT_INFO_KHR = 1000001001,
+    VK_STRUCTURE_TYPE_XLIB_SURFACE_CREATE_INFO_KHR = 1000004000,
+    VK_STRUCTURE_TYPE_XCB_SURFACE_CREATE_INFO_KHR = 1000005000,
+    VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR = 1000006000,
 }
 
 #[repr(i32)]
@@ -127,9 +135,13 @@ pub enum VkPhysicalDeviceType {
 pub enum VkFormat {
     VK_FORMAT_UNDEFINED = 0,
     VK_FORMAT_R8G8B8A8_UNORM = 37,
+    VK_FORMAT_R8G8B8A8_SRGB = 43,
     VK_FORMAT_B8G8R8A8_UNORM = 44,
+    VK_FORMAT_B8G8R8A8_SRGB = 50,
     VK_FORMAT_D32_SFLOAT = 126,
     VK_FORMAT_S8_UINT = 127,
+    VK_FORMAT_D24_UNORM_S8_UINT = 129,
+    VK_FORMAT_D32_SFLOAT_S8_UINT = 130,
 }
 
 #[repr(i32)]
@@ -178,6 +190,23 @@ pub type VkFramebuffer = u64;
 pub type VkCommandPool = u64;
 pub type VkFence = u64;
 pub type VkSemaphore = u64;
+pub type VkSurfaceKHR = u64;
+pub type VkSwapchainKHR = u64;
+pub type VkSampler = u64;
+pub type VkDescriptorSetLayout = u64;
+pub type VkDescriptorPool = u64;
+pub type VkDescriptorSet = u64;
+pub type VkPipelineCache = u64;
+
+pub const VK_COLOR_SPACE_SRGB_NONLINEAR_KHR: u32 = 0;
+pub const VK_PRESENT_MODE_IMMEDIATE_KHR: u32 = 0;
+pub const VK_PRESENT_MODE_FIFO_KHR: u32 = 2;
+pub const VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR: u32 = 0x0000_0001;
+pub const VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR: u32 = 0x0000_0001;
+pub const VK_IMAGE_USAGE_TRANSFER_SRC_BIT: u32 = 0x0000_0001;
+pub const VK_IMAGE_USAGE_TRANSFER_DST_BIT: u32 = 0x0000_0002;
+pub const VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT: u32 = 0x0000_0010;
+pub const VK_FENCE_CREATE_SIGNALED_BIT: u32 = 0x0000_0001;
 
 pub type PFN_vkVoidFunction = Option<unsafe extern "C" fn()>;
 
@@ -699,4 +728,176 @@ pub struct VkGraphicsPipelineCreateInfo {
     pub subpass: u32,
     pub basePipelineHandle: VkPipeline,
     pub basePipelineIndex: i32,
+}
+
+// ============================================================================
+// WSI, Sync, and Transfer Structures
+// ============================================================================
+
+#[repr(i32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VkIcdWsiPlatform {
+    VK_ICD_WSI_PLATFORM_MIR = 0,
+    VK_ICD_WSI_PLATFORM_WAYLAND = 1,
+    VK_ICD_WSI_PLATFORM_WIN32 = 2,
+    VK_ICD_WSI_PLATFORM_XCB = 3,
+    VK_ICD_WSI_PLATFORM_XLIB = 4,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VkIcdSurfaceBase {
+    pub platform: VkIcdWsiPlatform,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VkIcdSurfaceWayland {
+    pub base: VkIcdSurfaceBase,
+    pub display: *mut c_void,
+    pub surface: *mut c_void,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VkIcdSurfaceXcb {
+    pub base: VkIcdSurfaceBase,
+    pub connection: *mut c_void,
+    pub window: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VkIcdSurfaceXlib {
+    pub base: VkIcdSurfaceBase,
+    pub dpy: *mut c_void,
+    pub window: usize,
+}
+
+#[repr(C)]
+pub struct VkWaylandSurfaceCreateInfoKHR {
+    pub sType: VkStructureType,
+    pub pNext: *const c_void,
+    pub flags: VkFlags,
+    pub display: *mut c_void,
+    pub surface: *mut c_void,
+}
+
+#[repr(C)]
+pub struct VkXcbSurfaceCreateInfoKHR {
+    pub sType: VkStructureType,
+    pub pNext: *const c_void,
+    pub flags: VkFlags,
+    pub connection: *mut c_void,
+    pub window: u32,
+}
+
+#[repr(C)]
+pub struct VkXlibSurfaceCreateInfoKHR {
+    pub sType: VkStructureType,
+    pub pNext: *const c_void,
+    pub flags: VkFlags,
+    pub dpy: *mut c_void,
+    pub window: usize,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VkSurfaceCapabilitiesKHR {
+    pub minImageCount: u32,
+    pub maxImageCount: u32,
+    pub currentExtent: VkExtent2D,
+    pub minImageExtent: VkExtent2D,
+    pub maxImageExtent: VkExtent2D,
+    pub maxImageArrayLayers: u32,
+    pub supportedTransforms: VkFlags,
+    pub currentTransform: VkFlags,
+    pub supportedCompositeAlpha: VkFlags,
+    pub supportedUsageFlags: VkFlags,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VkSurfaceFormatKHR {
+    pub format: VkFormat,
+    pub colorSpace: u32,
+}
+
+#[repr(C)]
+pub struct VkSwapchainCreateInfoKHR {
+    pub sType: VkStructureType,
+    pub pNext: *const c_void,
+    pub flags: VkFlags,
+    pub surface: VkSurfaceKHR,
+    pub minImageCount: u32,
+    pub imageFormat: VkFormat,
+    pub imageColorSpace: u32,
+    pub imageExtent: VkExtent2D,
+    pub imageArrayLayers: u32,
+    pub imageUsage: VkFlags,
+    pub imageSharingMode: u32,
+    pub queueFamilyIndexCount: u32,
+    pub pQueueFamilyIndices: *const u32,
+    pub preTransform: u32,
+    pub compositeAlpha: u32,
+    pub presentMode: u32,
+    pub clipped: VkBool32,
+    pub oldSwapchain: VkSwapchainKHR,
+}
+
+#[repr(C)]
+pub struct VkPresentInfoKHR {
+    pub sType: VkStructureType,
+    pub pNext: *const c_void,
+    pub waitSemaphoreCount: u32,
+    pub pWaitSemaphores: *const VkSemaphore,
+    pub swapchainCount: u32,
+    pub pSwapchains: *const VkSwapchainKHR,
+    pub pImageIndices: *const u32,
+    pub pResults: *mut VkResult,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VkOffset3D {
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VkImageSubresourceLayers {
+    pub aspectMask: VkFlags,
+    pub mipLevel: u32,
+    pub baseArrayLayer: u32,
+    pub layerCount: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VkBufferImageCopy {
+    pub bufferOffset: VkDeviceSize,
+    pub bufferRowLength: u32,
+    pub bufferImageHeight: u32,
+    pub imageSubresource: VkImageSubresourceLayers,
+    pub imageOffset: VkOffset3D,
+    pub imageExtent: VkExtent3D,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VkMappedMemoryRange {
+    pub sType: VkStructureType,
+    pub pNext: *const c_void,
+    pub memory: VkDeviceMemory,
+    pub offset: VkDeviceSize,
+    pub size: VkDeviceSize,
+}
+
+#[repr(C)]
+pub struct VkFenceCreateInfo {
+    pub sType: VkStructureType,
+    pub pNext: *const c_void,
+    pub flags: VkFlags,
 }

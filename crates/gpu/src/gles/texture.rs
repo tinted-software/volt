@@ -130,13 +130,21 @@ impl TextureObject {
 pub fn bytes_per_pixel(format: GLenum, type_: GLenum) -> usize {
     match type_ {
         GL_UNSIGNED_SHORT_5_6_5 | GL_UNSIGNED_SHORT_4_4_4_4 | GL_UNSIGNED_SHORT_5_5_5_1 => 2,
-        _ => match format {
-            GL_RGBA | GL_BGRA_EXT => 4,
-            GL_RGB => 3,
-            GL_LUMINANCE_ALPHA => 2,
-            GL_ALPHA | GL_LUMINANCE => 1,
-            _ => 4,
-        },
+        _ => {
+            let components = match format {
+                GL_RGBA | GL_BGRA_EXT => 4,
+                GL_RGB => 3,
+                GL_LUMINANCE_ALPHA | GL_RG => 2,
+                GL_ALPHA | GL_LUMINANCE | GL_RED | GL_DEPTH_COMPONENT => 1,
+                _ => 4,
+            };
+            let comp_size = match type_ {
+                GL_FLOAT => 4,
+                GL_UNSIGNED_SHORT | GL_SHORT => 2,
+                _ => 1,
+            };
+            components * comp_size
+        }
     }
 }
 
@@ -204,7 +212,7 @@ pub fn convert_to_rgba8(
                 }
             }
         }
-        (GL_ALPHA, GL_UNSIGNED_BYTE) => {
+        (GL_ALPHA, GL_UNSIGNED_BYTE) | (GL_RED, GL_UNSIGNED_BYTE) => {
             for i in 0..num_pixels {
                 let dst_idx = i * 4;
                 if i < data.len() {
@@ -212,6 +220,18 @@ pub fn convert_to_rgba8(
                     out[dst_idx + 1] = 255;
                     out[dst_idx + 2] = 255;
                     out[dst_idx + 3] = data[i];
+                }
+            }
+        }
+        (GL_RG, GL_UNSIGNED_BYTE) => {
+            for i in 0..num_pixels {
+                let src_idx = i * 2;
+                let dst_idx = i * 4;
+                if src_idx + 1 < data.len() {
+                    out[dst_idx] = data[src_idx];
+                    out[dst_idx + 1] = data[src_idx + 1];
+                    out[dst_idx + 2] = 0;
+                    out[dst_idx + 3] = 255;
                 }
             }
         }

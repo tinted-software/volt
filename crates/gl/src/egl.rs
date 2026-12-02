@@ -12,6 +12,16 @@ use volt_gpu::gles::texture::TextureManager;
 use volt_gpu::gles::types::*;
 #[cfg(all(feature = "std", target_os = "linux"))]
 use volt_gpu::wsi::x11::X11ShmSurface;
+
+static CURRENT_EGL_API: AtomicU32 = AtomicU32::new(EGL_OPENGL_ES_API);
+
+pub fn set_current_api(api: EGLenum) {
+    CURRENT_EGL_API.store(api, Ordering::SeqCst);
+}
+
+pub fn current_api() -> EGLenum {
+    CURRENT_EGL_API.load(Ordering::SeqCst)
+}
 // every surface-creation path returns EGL_BAD_ALLOC.
 
 pub struct EglSurfaceState {
@@ -581,13 +591,29 @@ pub unsafe fn egl_create_context(
     dpy: EGLDisplay,
     _config: EGLConfig,
     _share_context: EGLContext,
-    _attrib_list: *const EGLint,
+    attrib_list: *const EGLint,
 ) -> EGLContext {
     let dpy_arc = if !dpy.is_null() {
         Arc::from_raw(dpy as *const Mutex<EglDisplayState>)
     } else {
         get_or_create_display()
     };
+
+    let mut client_version: i32 = 1;
+    if !attrib_list.is_null() {
+        let mut p = attrib_list;
+        loop {
+            let key = *p;
+            if key == EGL_NONE {
+                break;
+            }
+            let val = *p.add(1);
+            if key == 0x3098 {
+                client_version = val;
+            }
+            p = p.add(2);
+        }
+    }
 
     let (id, shared_lists) = {
         let d = dpy_arc.lock();
@@ -597,11 +623,10 @@ pub unsafe fn egl_create_context(
         )
     };
 
-    let gl_ctx = Arc::new(Mutex::new(GlContext::new(
-        id,
-        TextureManager::new(),
-        shared_lists,
-    )));
+    let mut ctx = GlContext::new(id, TextureManager::new(), shared_lists);
+    ctx.is_desktop_gl = current_api() == EGL_OPENGL_API;
+    ctx.client_version = client_version;
+    let gl_ctx = Arc::new(Mutex::new(ctx));
     let ctx_state = Arc::new(Mutex::new(EglContextState {
         id,
         gl_context: gl_ctx,

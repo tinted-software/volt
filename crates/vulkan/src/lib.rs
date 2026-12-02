@@ -60,7 +60,26 @@ pub struct Device {
     pub framebuffers: HashMap<VkFramebuffer, FramebufferInfo>,
     pub shader_modules: HashMap<VkShaderModule, SpirvModule>,
     pub pipelines: HashMap<VkPipeline, PipelineId>,
+    pub swapchains: HashMap<VkSwapchainKHR, SwapchainState>,
+    pub fences: HashMap<VkFence, bool>,
     pub next_handle: u64,
+}
+
+pub enum SwapchainPresenter {
+    None,
+    #[cfg(all(feature = "std", target_os = "linux"))]
+    Wayland(volt_gpu::wsi::wayland::WaylandShmSurface),
+    #[cfg(all(feature = "std", target_os = "linux"))]
+    Dri3(volt_gpu::wsi::dri3::Dri3Surface),
+}
+
+pub struct SwapchainState {
+    pub images: Vec<VkImage>,
+    pub width: u32,
+    pub height: u32,
+    pub format: VkFormat,
+    pub next_image: usize,
+    pub presenter: SwapchainPresenter,
 }
 
 pub struct BufferBinding {
@@ -264,6 +283,124 @@ pub unsafe extern "C" fn vk_icdGetInstanceProcAddr(
         b"vkQueueSubmit" => Some(core::mem::transmute(vkQueueSubmit as *const () as usize)),
         b"vkQueueWaitIdle" => Some(core::mem::transmute(vkQueueWaitIdle as *const () as usize)),
         b"vkDeviceWaitIdle" => Some(core::mem::transmute(vkDeviceWaitIdle as *const () as usize)),
+        b"vkCreateWaylandSurfaceKHR" => Some(core::mem::transmute(
+            vkCreateWaylandSurfaceKHR as *const () as usize,
+        )),
+        b"vkCreateXcbSurfaceKHR" => Some(core::mem::transmute(
+            vkCreateXcbSurfaceKHR as *const () as usize,
+        )),
+        b"vkCreateXlibSurfaceKHR" => Some(core::mem::transmute(
+            vkCreateXlibSurfaceKHR as *const () as usize,
+        )),
+        b"vkDestroySurfaceKHR" => Some(core::mem::transmute(
+            vkDestroySurfaceKHR as *const () as usize,
+        )),
+        b"vkGetPhysicalDeviceSurfaceSupportKHR" => Some(core::mem::transmute(
+            vkGetPhysicalDeviceSurfaceSupportKHR as *const () as usize,
+        )),
+        b"vkGetPhysicalDeviceWaylandPresentationSupportKHR" => Some(core::mem::transmute(
+            vkGetPhysicalDeviceWaylandPresentationSupportKHR as *const () as usize,
+        )),
+        b"vkGetPhysicalDeviceXcbPresentationSupportKHR" => Some(core::mem::transmute(
+            vkGetPhysicalDeviceXcbPresentationSupportKHR as *const () as usize,
+        )),
+        b"vkGetPhysicalDeviceXlibPresentationSupportKHR" => Some(core::mem::transmute(
+            vkGetPhysicalDeviceXlibPresentationSupportKHR as *const () as usize,
+        )),
+        b"vkGetPhysicalDeviceSurfaceCapabilitiesKHR" => Some(core::mem::transmute(
+            vkGetPhysicalDeviceSurfaceCapabilitiesKHR as *const () as usize,
+        )),
+        b"vkGetPhysicalDeviceSurfaceFormatsKHR" => Some(core::mem::transmute(
+            vkGetPhysicalDeviceSurfaceFormatsKHR as *const () as usize,
+        )),
+        b"vkGetPhysicalDeviceSurfacePresentModesKHR" => Some(core::mem::transmute(
+            vkGetPhysicalDeviceSurfacePresentModesKHR as *const () as usize,
+        )),
+        b"vkCreateSwapchainKHR" => Some(core::mem::transmute(
+            vkCreateSwapchainKHR as *const () as usize,
+        )),
+        b"vkDestroySwapchainKHR" => Some(core::mem::transmute(
+            vkDestroySwapchainKHR as *const () as usize,
+        )),
+        b"vkGetSwapchainImagesKHR" => Some(core::mem::transmute(
+            vkGetSwapchainImagesKHR as *const () as usize,
+        )),
+        b"vkAcquireNextImageKHR" => Some(core::mem::transmute(
+            vkAcquireNextImageKHR as *const () as usize,
+        )),
+        b"vkQueuePresentKHR" => Some(core::mem::transmute(
+            vkQueuePresentKHR as *const () as usize,
+        )),
+        b"vkCreateSemaphore" => Some(core::mem::transmute(
+            vkCreateSemaphore as *const () as usize,
+        )),
+        b"vkDestroySemaphore" => Some(core::mem::transmute(
+            vkDestroySemaphore as *const () as usize,
+        )),
+        b"vkCreateFence" => Some(core::mem::transmute(vkCreateFence as *const () as usize)),
+        b"vkDestroyFence" => Some(core::mem::transmute(vkDestroyFence as *const () as usize)),
+        b"vkWaitForFences" => Some(core::mem::transmute(vkWaitForFences as *const () as usize)),
+        b"vkResetFences" => Some(core::mem::transmute(vkResetFences as *const () as usize)),
+        b"vkGetFenceStatus" => Some(core::mem::transmute(vkGetFenceStatus as *const () as usize)),
+        b"vkCreateSampler" => Some(core::mem::transmute(vkCreateSampler as *const () as usize)),
+        b"vkDestroySampler" => Some(core::mem::transmute(vkDestroySampler as *const () as usize)),
+        b"vkCreateDescriptorSetLayout" => Some(core::mem::transmute(
+            vkCreateDescriptorSetLayout as *const () as usize,
+        )),
+        b"vkDestroyDescriptorSetLayout" => Some(core::mem::transmute(
+            vkDestroyDescriptorSetLayout as *const () as usize,
+        )),
+        b"vkCreateDescriptorPool" => Some(core::mem::transmute(
+            vkCreateDescriptorPool as *const () as usize,
+        )),
+        b"vkDestroyDescriptorPool" => Some(core::mem::transmute(
+            vkDestroyDescriptorPool as *const () as usize,
+        )),
+        b"vkAllocateDescriptorSets" => Some(core::mem::transmute(
+            vkAllocateDescriptorSets as *const () as usize,
+        )),
+        b"vkFreeDescriptorSets" => Some(core::mem::transmute(
+            vkFreeDescriptorSets as *const () as usize,
+        )),
+        b"vkUpdateDescriptorSets" => Some(core::mem::transmute(
+            vkUpdateDescriptorSets as *const () as usize,
+        )),
+        b"vkCmdBindDescriptorSets" => Some(core::mem::transmute(
+            vkCmdBindDescriptorSets as *const () as usize,
+        )),
+        b"vkCreatePipelineCache" => Some(core::mem::transmute(
+            vkCreatePipelineCache as *const () as usize,
+        )),
+        b"vkDestroyPipelineCache" => Some(core::mem::transmute(
+            vkDestroyPipelineCache as *const () as usize,
+        )),
+        b"vkResetCommandBuffer" => Some(core::mem::transmute(
+            vkResetCommandBuffer as *const () as usize,
+        )),
+        b"vkResetCommandPool" => Some(core::mem::transmute(
+            vkResetCommandPool as *const () as usize,
+        )),
+        b"vkCmdPipelineBarrier" => Some(core::mem::transmute(
+            vkCmdPipelineBarrier as *const () as usize,
+        )),
+        b"vkCmdCopyBufferToImage" => Some(core::mem::transmute(
+            vkCmdCopyBufferToImage as *const () as usize,
+        )),
+        b"vkCmdCopyImageToBuffer" => Some(core::mem::transmute(
+            vkCmdCopyImageToBuffer as *const () as usize,
+        )),
+        b"vkCmdClearColorImage" => Some(core::mem::transmute(
+            vkCmdClearColorImage as *const () as usize,
+        )),
+        b"vkCmdPushConstants" => Some(core::mem::transmute(
+            vkCmdPushConstants as *const () as usize,
+        )),
+        b"vkFlushMappedMemoryRanges" => Some(core::mem::transmute(
+            vkFlushMappedMemoryRanges as *const () as usize,
+        )),
+        b"vkInvalidateMappedMemoryRanges" => Some(core::mem::transmute(
+            vkInvalidateMappedMemoryRanges as *const () as usize,
+        )),
         _ => None,
     }
 }
@@ -321,22 +458,64 @@ fn create_instance_inner() -> Box<Instance> {
     inst
 }
 
+const INSTANCE_EXTENSIONS: &[(&[u8], u32)] = &[
+    (b"VK_KHR_surface\0", 25),
+    (b"VK_KHR_wayland_surface\0", 6),
+    (b"VK_KHR_xcb_surface\0", 6),
+    (b"VK_KHR_xlib_surface\0", 6),
+];
+
+const DEVICE_EXTENSIONS: &[(&[u8], u32)] = &[(b"VK_KHR_swapchain\0", 70)];
+
+unsafe fn enumerate_extensions(
+    exts: &[(&[u8], u32)],
+    pPropertyCount: *mut u32,
+    pProperties: *mut VkExtensionProperties,
+) -> VkResult {
+    if pPropertyCount.is_null() {
+        return VkResult::VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if pProperties.is_null() {
+        *pPropertyCount = exts.len() as u32;
+        return VkResult::VK_SUCCESS;
+    }
+    let cap = *pPropertyCount as usize;
+    let count = cap.min(exts.len());
+    for (i, &(name, ver)) in exts.iter().take(count).enumerate() {
+        let dst = &mut *pProperties.add(i);
+        dst.extensionName = [0; VK_MAX_EXTENSION_NAME_SIZE];
+        for (j, &b) in name.iter().take(VK_MAX_EXTENSION_NAME_SIZE).enumerate() {
+            dst.extensionName[j] = b as c_char;
+        }
+        dst.specVersion = ver;
+    }
+    *pPropertyCount = count as u32;
+    if count < exts.len() {
+        VkResult::VK_INCOMPLETE
+    } else {
+        VkResult::VK_SUCCESS
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vkEnumerateInstanceExtensionProperties(
-    _pLayerName: *const c_char,
+    pLayerName: *const c_char,
     pPropertyCount: *mut u32,
-    _pProperties: *mut c_void,
+    pProperties: *mut VkExtensionProperties,
 ) -> VkResult {
-    if !pPropertyCount.is_null() {
-        *pPropertyCount = 0;
+    if !pLayerName.is_null() {
+        if !pPropertyCount.is_null() {
+            *pPropertyCount = 0;
+        }
+        return VkResult::VK_SUCCESS;
     }
-    VkResult::VK_SUCCESS
+    enumerate_extensions(INSTANCE_EXTENSIONS, pPropertyCount, pProperties)
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vkEnumerateInstanceVersion(pApiVersion: *mut u32) -> VkResult {
     if !pApiVersion.is_null() {
-        *pApiVersion = 1 << 22; // VK_MAKE_VERSION(1, 0, 0)
+        *pApiVersion = VK_API_VERSION_1_0;
     }
     VkResult::VK_SUCCESS
 }
@@ -344,14 +523,17 @@ pub unsafe extern "C" fn vkEnumerateInstanceVersion(pApiVersion: *mut u32) -> Vk
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vkEnumerateDeviceExtensionProperties(
     _physicalDevice: VkPhysicalDevice,
-    _pLayerName: *const c_char,
+    pLayerName: *const c_char,
     pPropertyCount: *mut u32,
-    _pProperties: *mut c_void,
+    pProperties: *mut VkExtensionProperties,
 ) -> VkResult {
-    if !pPropertyCount.is_null() {
-        *pPropertyCount = 0;
+    if !pLayerName.is_null() {
+        if !pPropertyCount.is_null() {
+            *pPropertyCount = 0;
+        }
+        return VkResult::VK_SUCCESS;
     }
-    VkResult::VK_SUCCESS
+    enumerate_extensions(DEVICE_EXTENSIONS, pPropertyCount, pProperties)
 }
 
 #[repr(C)]
@@ -365,12 +547,29 @@ pub struct VkFormatProperties {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vkGetPhysicalDeviceFormatProperties(
     _physicalDevice: VkPhysicalDevice,
-    _format: u32,
+    format: u32,
     pFormatProperties: *mut VkFormatProperties,
 ) {
-    if !pFormatProperties.is_null() {
-        *pFormatProperties = VkFormatProperties::default();
+    if pFormatProperties.is_null() {
+        return;
     }
+    // Sampled (0x1) | ColorAttachment (0x80) | BlitSrc (0x400) | BlitDst (0x800) | TransferSrc (0x4000) | TransferDst (0x8000)
+    const COLOR_FEATURES: u32 = 0x1 | 0x80 | 0x400 | 0x800 | 0x4000 | 0x8000;
+    const DEPTH_FEATURES: u32 = 0x200 | 0x4000 | 0x8000;
+    let props = match format {
+        37 | 43 | 44 | 50 => VkFormatProperties {
+            linearTilingFeatures: COLOR_FEATURES,
+            optimalTilingFeatures: COLOR_FEATURES,
+            bufferFeatures: 0,
+        },
+        126 | 127 | 129 | 130 => VkFormatProperties {
+            linearTilingFeatures: DEPTH_FEATURES,
+            optimalTilingFeatures: DEPTH_FEATURES,
+            bufferFeatures: 0,
+        },
+        _ => VkFormatProperties::default(),
+    };
+    *pFormatProperties = props;
 }
 
 #[repr(C)]
@@ -487,9 +686,23 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceProperties(
     props.driverVersion = VK_MAKE_API_VERSION(0, 0, 1, 0);
     props.vendorID = VANTAGE_VENDOR_ID;
     props.deviceID = VANTAGE_DEVICE_ID;
-    props.deviceType = VkPhysicalDeviceType::VK_PHYSICAL_DEVICE_TYPE_CPU;
+    #[cfg(all(feature = "std", feature = "amdgpu", target_os = "linux"))]
+    let use_amdgpu = volt_gpu::wsi::amdgpu_drm::is_amdgpu_env_enabled();
+    #[cfg(not(all(feature = "std", feature = "amdgpu", target_os = "linux")))]
+    let use_amdgpu = false;
 
-    let name = b"Vantage Software Rasterizer\0";
+    props.deviceType = if use_amdgpu {
+        VkPhysicalDeviceType::VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU
+    } else {
+        VkPhysicalDeviceType::VK_PHYSICAL_DEVICE_TYPE_CPU
+    };
+
+    let name: &[u8] = if use_amdgpu {
+        b"Volt AMDGPU (GFX10.3)\0"
+    } else {
+        b"Volt Software Rasterizer\0"
+    };
+    props.deviceName = [0; VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
     for (i, &b) in name.iter().enumerate() {
         props.deviceName[i] = b as c_char;
     }
@@ -589,6 +802,8 @@ fn create_device_inner() -> Box<Device> {
         framebuffers: HashMap::new(),
         shader_modules: HashMap::new(),
         pipelines: HashMap::new(),
+        swapchains: HashMap::new(),
+        fences: HashMap::new(),
         next_handle: 1,
     });
     dev.queue.device = &mut *dev as *mut Device;
@@ -792,8 +1007,12 @@ pub unsafe extern "C" fn vkCreateImage(
     let info = &*pCreateInfo;
 
     let hal_fmt = match info.format {
-        VkFormat::VK_FORMAT_B8G8R8A8_UNORM => HalFormat::B8G8R8A8Unorm,
-        VkFormat::VK_FORMAT_D32_SFLOAT => HalFormat::D32Sfloat,
+        VkFormat::VK_FORMAT_B8G8R8A8_UNORM | VkFormat::VK_FORMAT_B8G8R8A8_SRGB => {
+            HalFormat::B8G8R8A8Unorm
+        }
+        VkFormat::VK_FORMAT_D32_SFLOAT | VkFormat::VK_FORMAT_D32_SFLOAT_S8_UINT => {
+            HalFormat::D32Sfloat
+        }
         VkFormat::VK_FORMAT_S8_UINT => HalFormat::S8Uint,
         _ => HalFormat::R8G8B8A8Unorm,
     };
@@ -1372,18 +1591,60 @@ pub unsafe extern "C" fn vkCmdDrawIndexed(
     });
 }
 
+fn sync_buffers_to_hal(dev: &mut Device) {
+    for binding in dev.buffers.values() {
+        let Some((mem_handle, mem_offset)) = binding.bound_memory else {
+            continue;
+        };
+        let Some(mem) = dev.memory_allocations.get(&mem_handle) else {
+            continue;
+        };
+        let start = mem_offset as usize;
+        if start >= mem.len() {
+            continue;
+        }
+        let Some(hal_buf) = dev.hal.buffer_mut(binding.hal_id) else {
+            continue;
+        };
+        let copy_len = hal_buf.data.len().min(mem.len() - start);
+        hal_buf.data[..copy_len].copy_from_slice(&mem[start..start + copy_len]);
+    }
+}
+
+fn sync_buffers_from_hal(dev: &mut Device) {
+    for binding in dev.buffers.values() {
+        let Some((mem_handle, mem_offset)) = binding.bound_memory else {
+            continue;
+        };
+        let Some(hal_buf) = dev.hal.buffer(binding.hal_id) else {
+            continue;
+        };
+        let Some(mem) = dev.memory_allocations.get_mut(&mem_handle) else {
+            continue;
+        };
+        let start = mem_offset as usize;
+        if start >= mem.len() {
+            continue;
+        }
+        let copy_len = hal_buf.data.len().min(mem.len() - start);
+        mem[start..start + copy_len].copy_from_slice(&hal_buf.data[..copy_len]);
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vkQueueSubmit(
     queue: VkQueue,
     submitCount: u32,
     pSubmits: *const VkSubmitInfo,
-    _fence: VkFence,
+    fence: VkFence,
 ) -> VkResult {
     if queue.is_null() {
         return VkResult::VK_ERROR_INITIALIZATION_FAILED;
     }
     let q = &*(queue as *const Queue);
     let dev = &mut *q.device;
+
+    sync_buffers_to_hal(dev);
 
     if submitCount > 0 && !pSubmits.is_null() {
         for i in 0..submitCount as usize {
@@ -1398,6 +1659,11 @@ pub unsafe extern "C" fn vkQueueSubmit(
         }
     }
 
+    sync_buffers_from_hal(dev);
+    if fence != 0 {
+        dev.fences.insert(fence, true);
+    }
+
     VkResult::VK_SUCCESS
 }
 
@@ -1406,6 +1672,9 @@ pub unsafe extern "C" fn vkQueueWaitIdle(queue: VkQueue) -> VkResult {
     if queue.is_null() {
         return VkResult::VK_ERROR_INITIALIZATION_FAILED;
     }
+    let q = &*(queue as *const Queue);
+    let dev = &mut *q.device;
+    dev.hal.hw.flush();
     VkResult::VK_SUCCESS
 }
 
@@ -1414,6 +1683,922 @@ pub unsafe extern "C" fn vkDeviceWaitIdle(device: VkDevice) -> VkResult {
     if device.is_null() {
         return VkResult::VK_ERROR_INITIALIZATION_FAILED;
     }
+    let dev = &mut *(device as *mut Device);
+    dev.hal.hw.flush();
+    VkResult::VK_SUCCESS
+}
+
+// ============================================================================
+// WSI (VK_KHR_surface / wayland / xcb / xlib / swapchain)
+// ============================================================================
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vkCreateWaylandSurfaceKHR(
+    _instance: VkInstance,
+    pCreateInfo: *const VkWaylandSurfaceCreateInfoKHR,
+    _pAllocator: *const c_void,
+    pSurface: *mut VkSurfaceKHR,
+) -> VkResult {
+    if pCreateInfo.is_null() || pSurface.is_null() {
+        return VkResult::VK_ERROR_INITIALIZATION_FAILED;
+    }
+    let info = &*pCreateInfo;
+    let surf = Box::new(VkIcdSurfaceWayland {
+        base: VkIcdSurfaceBase {
+            platform: VkIcdWsiPlatform::VK_ICD_WSI_PLATFORM_WAYLAND,
+        },
+        display: info.display,
+        surface: info.surface,
+    });
+    *pSurface = Box::into_raw(surf) as usize as VkSurfaceKHR;
+    VkResult::VK_SUCCESS
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vkCreateXcbSurfaceKHR(
+    _instance: VkInstance,
+    pCreateInfo: *const VkXcbSurfaceCreateInfoKHR,
+    _pAllocator: *const c_void,
+    pSurface: *mut VkSurfaceKHR,
+) -> VkResult {
+    if pCreateInfo.is_null() || pSurface.is_null() {
+        return VkResult::VK_ERROR_INITIALIZATION_FAILED;
+    }
+    let info = &*pCreateInfo;
+    let surf = Box::new(VkIcdSurfaceXcb {
+        base: VkIcdSurfaceBase {
+            platform: VkIcdWsiPlatform::VK_ICD_WSI_PLATFORM_XCB,
+        },
+        connection: info.connection,
+        window: info.window,
+    });
+    *pSurface = Box::into_raw(surf) as usize as VkSurfaceKHR;
+    VkResult::VK_SUCCESS
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vkCreateXlibSurfaceKHR(
+    _instance: VkInstance,
+    pCreateInfo: *const VkXlibSurfaceCreateInfoKHR,
+    _pAllocator: *const c_void,
+    pSurface: *mut VkSurfaceKHR,
+) -> VkResult {
+    if pCreateInfo.is_null() || pSurface.is_null() {
+        return VkResult::VK_ERROR_INITIALIZATION_FAILED;
+    }
+    let info = &*pCreateInfo;
+    let surf = Box::new(VkIcdSurfaceXlib {
+        base: VkIcdSurfaceBase {
+            platform: VkIcdWsiPlatform::VK_ICD_WSI_PLATFORM_XLIB,
+        },
+        dpy: info.dpy,
+        window: info.window,
+    });
+    *pSurface = Box::into_raw(surf) as usize as VkSurfaceKHR;
+    VkResult::VK_SUCCESS
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vkDestroySurfaceKHR(
+    _instance: VkInstance,
+    surface: VkSurfaceKHR,
+    _pAllocator: *const c_void,
+) {
+    if surface == 0 {
+        return;
+    }
+    let base = &*(surface as usize as *const VkIcdSurfaceBase);
+    match base.platform {
+        VkIcdWsiPlatform::VK_ICD_WSI_PLATFORM_WAYLAND => {
+            drop(Box::from_raw(surface as usize as *mut VkIcdSurfaceWayland));
+        }
+        VkIcdWsiPlatform::VK_ICD_WSI_PLATFORM_XCB => {
+            drop(Box::from_raw(surface as usize as *mut VkIcdSurfaceXcb));
+        }
+        VkIcdWsiPlatform::VK_ICD_WSI_PLATFORM_XLIB => {
+            drop(Box::from_raw(surface as usize as *mut VkIcdSurfaceXlib));
+        }
+        _ => {}
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vkGetPhysicalDeviceSurfaceSupportKHR(
+    _physicalDevice: VkPhysicalDevice,
+    _queueFamilyIndex: u32,
+    _surface: VkSurfaceKHR,
+    pSupported: *mut VkBool32,
+) -> VkResult {
+    if !pSupported.is_null() {
+        *pSupported = VK_TRUE;
+    }
+    VkResult::VK_SUCCESS
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vkGetPhysicalDeviceWaylandPresentationSupportKHR(
+    _physicalDevice: VkPhysicalDevice,
+    _queueFamilyIndex: u32,
+    _display: *mut c_void,
+) -> VkBool32 {
+    VK_TRUE
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vkGetPhysicalDeviceXcbPresentationSupportKHR(
+    _physicalDevice: VkPhysicalDevice,
+    _queueFamilyIndex: u32,
+    _connection: *mut c_void,
+    _visual_id: u32,
+) -> VkBool32 {
+    VK_TRUE
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vkGetPhysicalDeviceXlibPresentationSupportKHR(
+    _physicalDevice: VkPhysicalDevice,
+    _queueFamilyIndex: u32,
+    _dpy: *mut c_void,
+    _visualID: usize,
+) -> VkBool32 {
+    VK_TRUE
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vkGetPhysicalDeviceSurfaceCapabilitiesKHR(
+    _physicalDevice: VkPhysicalDevice,
+    _surface: VkSurfaceKHR,
+    pSurfaceCapabilities: *mut VkSurfaceCapabilitiesKHR,
+) -> VkResult {
+    if pSurfaceCapabilities.is_null() {
+        return VkResult::VK_ERROR_INITIALIZATION_FAILED;
+    }
+    *pSurfaceCapabilities = VkSurfaceCapabilitiesKHR {
+        minImageCount: 2,
+        maxImageCount: 4,
+        currentExtent: VkExtent2D {
+            width: 0xFFFF_FFFF,
+            height: 0xFFFF_FFFF,
+        },
+        minImageExtent: VkExtent2D {
+            width: 1,
+            height: 1,
+        },
+        maxImageExtent: VkExtent2D {
+            width: 16384,
+            height: 16384,
+        },
+        maxImageArrayLayers: 1,
+        supportedTransforms: VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR,
+        currentTransform: VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR,
+        supportedCompositeAlpha: VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
+        supportedUsageFlags: VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
+            | VK_IMAGE_USAGE_TRANSFER_SRC_BIT
+            | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+    };
+    VkResult::VK_SUCCESS
+}
+
+const SURFACE_FORMATS: &[VkSurfaceFormatKHR] = &[
+    VkSurfaceFormatKHR {
+        format: VkFormat::VK_FORMAT_B8G8R8A8_UNORM,
+        colorSpace: VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,
+    },
+    VkSurfaceFormatKHR {
+        format: VkFormat::VK_FORMAT_B8G8R8A8_SRGB,
+        colorSpace: VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,
+    },
+    VkSurfaceFormatKHR {
+        format: VkFormat::VK_FORMAT_R8G8B8A8_UNORM,
+        colorSpace: VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,
+    },
+];
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vkGetPhysicalDeviceSurfaceFormatsKHR(
+    _physicalDevice: VkPhysicalDevice,
+    _surface: VkSurfaceKHR,
+    pSurfaceFormatCount: *mut u32,
+    pSurfaceFormats: *mut VkSurfaceFormatKHR,
+) -> VkResult {
+    if pSurfaceFormatCount.is_null() {
+        return VkResult::VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if pSurfaceFormats.is_null() {
+        *pSurfaceFormatCount = SURFACE_FORMATS.len() as u32;
+        return VkResult::VK_SUCCESS;
+    }
+    let cap = *pSurfaceFormatCount as usize;
+    let count = cap.min(SURFACE_FORMATS.len());
+    for (i, &fmt) in SURFACE_FORMATS.iter().take(count).enumerate() {
+        *pSurfaceFormats.add(i) = fmt;
+    }
+    *pSurfaceFormatCount = count as u32;
+    if count < SURFACE_FORMATS.len() {
+        VkResult::VK_INCOMPLETE
+    } else {
+        VkResult::VK_SUCCESS
+    }
+}
+
+const PRESENT_MODES: &[u32] = &[VK_PRESENT_MODE_FIFO_KHR, VK_PRESENT_MODE_IMMEDIATE_KHR];
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vkGetPhysicalDeviceSurfacePresentModesKHR(
+    _physicalDevice: VkPhysicalDevice,
+    _surface: VkSurfaceKHR,
+    pPresentModeCount: *mut u32,
+    pPresentModes: *mut u32,
+) -> VkResult {
+    if pPresentModeCount.is_null() {
+        return VkResult::VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if pPresentModes.is_null() {
+        *pPresentModeCount = PRESENT_MODES.len() as u32;
+        return VkResult::VK_SUCCESS;
+    }
+    let cap = *pPresentModeCount as usize;
+    let count = cap.min(PRESENT_MODES.len());
+    for (i, &mode) in PRESENT_MODES.iter().take(count).enumerate() {
+        *pPresentModes.add(i) = mode;
+    }
+    *pPresentModeCount = count as u32;
+    if count < PRESENT_MODES.len() {
+        VkResult::VK_INCOMPLETE
+    } else {
+        VkResult::VK_SUCCESS
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vkCreateSwapchainKHR(
+    device: VkDevice,
+    pCreateInfo: *const VkSwapchainCreateInfoKHR,
+    _pAllocator: *const c_void,
+    pSwapchain: *mut VkSwapchainKHR,
+) -> VkResult {
+    if device.is_null() || pCreateInfo.is_null() || pSwapchain.is_null() {
+        return VkResult::VK_ERROR_INITIALIZATION_FAILED;
+    }
+    let dev = &mut *(device as *mut Device);
+    let info = &*pCreateInfo;
+    let w = info.imageExtent.width.max(1);
+    let h = info.imageExtent.height.max(1);
+    let image_count = info.minImageCount.max(2) as usize;
+
+    let hal_fmt = match info.imageFormat {
+        VkFormat::VK_FORMAT_B8G8R8A8_UNORM | VkFormat::VK_FORMAT_B8G8R8A8_SRGB => {
+            HalFormat::B8G8R8A8Unorm
+        }
+        _ => HalFormat::R8G8B8A8Unorm,
+    };
+
+    let mut images = Vec::with_capacity(image_count);
+    for _ in 0..image_count {
+        let hal_id = dev.hal.create_image(hal_fmt, w, h);
+        let handle = dev.next_handle;
+        dev.next_handle += 1;
+        dev.images.insert(
+            handle,
+            ImageBinding {
+                hal_id,
+                format: info.imageFormat,
+                width: w,
+                height: h,
+                bound_memory: None,
+            },
+        );
+        images.push(handle);
+    }
+
+    #[cfg(all(feature = "std", target_os = "linux"))]
+    let presenter = if info.surface != 0 {
+        let base = &*(info.surface as usize as *const VkIcdSurfaceBase);
+        match base.platform {
+            VkIcdWsiPlatform::VK_ICD_WSI_PLATFORM_WAYLAND => {
+                let wl = &*(info.surface as usize as *const VkIcdSurfaceWayland);
+                match volt_gpu::wsi::wayland::WaylandShmSurface::from_raw_surface(
+                    wl.display, wl.surface, w, h,
+                ) {
+                    Ok(s) => SwapchainPresenter::Wayland(s),
+                    Err(_) => SwapchainPresenter::None,
+                }
+            }
+            VkIcdWsiPlatform::VK_ICD_WSI_PLATFORM_XCB => {
+                let xcb = &*(info.surface as usize as *const VkIcdSurfaceXcb);
+                match volt_gpu::wsi::dri3::Dri3Surface::new(xcb.window, w, h) {
+                    Some(d) => SwapchainPresenter::Dri3(d),
+                    None => SwapchainPresenter::None,
+                }
+            }
+            VkIcdWsiPlatform::VK_ICD_WSI_PLATFORM_XLIB => {
+                let xlib = &*(info.surface as usize as *const VkIcdSurfaceXlib);
+                match volt_gpu::wsi::dri3::Dri3Surface::new(xlib.window as u32, w, h) {
+                    Some(d) => SwapchainPresenter::Dri3(d),
+                    None => SwapchainPresenter::None,
+                }
+            }
+            _ => SwapchainPresenter::None,
+        }
+    } else {
+        SwapchainPresenter::None
+    };
+
+    #[cfg(not(all(feature = "std", target_os = "linux")))]
+    let presenter = SwapchainPresenter::None;
+
+    let sc_handle = dev.next_handle;
+    dev.next_handle += 1;
+    dev.swapchains.insert(
+        sc_handle,
+        SwapchainState {
+            images,
+            width: w,
+            height: h,
+            format: info.imageFormat,
+            next_image: 0,
+            presenter,
+        },
+    );
+    *pSwapchain = sc_handle;
+    VkResult::VK_SUCCESS
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vkDestroySwapchainKHR(
+    device: VkDevice,
+    swapchain: VkSwapchainKHR,
+    _pAllocator: *const c_void,
+) {
+    if device.is_null() {
+        return;
+    }
+    let dev = &mut *(device as *mut Device);
+    if let Some(sc) = dev.swapchains.remove(&swapchain) {
+        for img_handle in sc.images {
+            if let Some(binding) = dev.images.remove(&img_handle) {
+                dev.hal.destroy_image(binding.hal_id);
+            }
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vkGetSwapchainImagesKHR(
+    device: VkDevice,
+    swapchain: VkSwapchainKHR,
+    pSwapchainImageCount: *mut u32,
+    pSwapchainImages: *mut VkImage,
+) -> VkResult {
+    if device.is_null() || pSwapchainImageCount.is_null() {
+        return VkResult::VK_ERROR_INITIALIZATION_FAILED;
+    }
+    let dev = &*(device as *const Device);
+    let Some(sc) = dev.swapchains.get(&swapchain) else {
+        return VkResult::VK_ERROR_INITIALIZATION_FAILED;
+    };
+    if pSwapchainImages.is_null() {
+        *pSwapchainImageCount = sc.images.len() as u32;
+        return VkResult::VK_SUCCESS;
+    }
+    let cap = *pSwapchainImageCount as usize;
+    let count = cap.min(sc.images.len());
+    for (i, &img) in sc.images.iter().take(count).enumerate() {
+        *pSwapchainImages.add(i) = img;
+    }
+    *pSwapchainImageCount = count as u32;
+    if count < sc.images.len() {
+        VkResult::VK_INCOMPLETE
+    } else {
+        VkResult::VK_SUCCESS
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vkAcquireNextImageKHR(
+    device: VkDevice,
+    swapchain: VkSwapchainKHR,
+    _timeout: u64,
+    _semaphore: VkSemaphore,
+    fence: VkFence,
+    pImageIndex: *mut u32,
+) -> VkResult {
+    if device.is_null() || pImageIndex.is_null() {
+        return VkResult::VK_ERROR_INITIALIZATION_FAILED;
+    }
+    let dev = &mut *(device as *mut Device);
+    let Some(sc) = dev.swapchains.get_mut(&swapchain) else {
+        return VkResult::VK_ERROR_OUT_OF_DATE_KHR;
+    };
+    if sc.images.is_empty() {
+        return VkResult::VK_ERROR_OUT_OF_DATE_KHR;
+    }
+    let idx = sc.next_image % sc.images.len();
+    sc.next_image = (idx + 1) % sc.images.len();
+    *pImageIndex = idx as u32;
+    if fence != 0 {
+        dev.fences.insert(fence, true);
+    }
+    VkResult::VK_SUCCESS
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vkQueuePresentKHR(
+    queue: VkQueue,
+    pPresentInfo: *const VkPresentInfoKHR,
+) -> VkResult {
+    if queue.is_null() || pPresentInfo.is_null() {
+        return VkResult::VK_ERROR_INITIALIZATION_FAILED;
+    }
+    let q = &*(queue as *const Queue);
+    let dev = &mut *q.device;
+    let info = &*pPresentInfo;
+
+    dev.hal.hw.flush();
+
+    for i in 0..info.swapchainCount as usize {
+        let sc_handle = *info.pSwapchains.add(i);
+        let img_idx = *info.pImageIndices.add(i) as usize;
+        let res = if let Some(sc) = dev.swapchains.get_mut(&sc_handle)
+            && let Some(&img_handle) = sc.images.get(img_idx)
+            && let Some(binding) = dev.images.get(&img_handle)
+            && let Some(hal_img) = dev.hal.image(binding.hal_id)
+        {
+            let pitch = hal_img.row_pitch as usize;
+            let raw = hal_img.slice();
+            let needs_rb_swap = matches!(
+                sc.format,
+                VkFormat::VK_FORMAT_R8G8B8A8_UNORM | VkFormat::VK_FORMAT_R8G8B8A8_SRGB
+            );
+            let swizzled = if needs_rb_swap {
+                let mut buf = raw.to_vec();
+                for px in buf.as_chunks_mut::<4>().0 {
+                    px.swap(0, 2);
+                }
+                Some(buf)
+            } else {
+                None
+            };
+            let pixels = swizzled.as_deref().unwrap_or(raw);
+
+            match &mut sc.presenter {
+                SwapchainPresenter::None => VkResult::VK_SUCCESS,
+                #[cfg(all(feature = "std", target_os = "linux"))]
+                SwapchainPresenter::Wayland(wl) => {
+                    if wl.present(pixels, pitch) {
+                        VkResult::VK_SUCCESS
+                    } else {
+                        VkResult::VK_ERROR_SURFACE_LOST_KHR
+                    }
+                }
+                #[cfg(all(feature = "std", target_os = "linux"))]
+                SwapchainPresenter::Dri3(dri3) => {
+                    if dri3.present(pixels, pitch) {
+                        VkResult::VK_SUCCESS
+                    } else {
+                        VkResult::VK_ERROR_SURFACE_LOST_KHR
+                    }
+                }
+            }
+        } else {
+            VkResult::VK_ERROR_OUT_OF_DATE_KHR
+        };
+
+        if !info.pResults.is_null() {
+            *info.pResults.add(i) = res;
+        }
+        if res != VkResult::VK_SUCCESS {
+            return res;
+        }
+    }
+
+    VkResult::VK_SUCCESS
+}
+
+// ============================================================================
+// Sync, Descriptors, Transfers, and Memory Sync
+// ============================================================================
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vkCreateSemaphore(
+    device: VkDevice,
+    _pCreateInfo: *const c_void,
+    _pAllocator: *const c_void,
+    pSemaphore: *mut VkSemaphore,
+) -> VkResult {
+    if device.is_null() || pSemaphore.is_null() {
+        return VkResult::VK_ERROR_INITIALIZATION_FAILED;
+    }
+    let dev = &mut *(device as *mut Device);
+    let handle = dev.next_handle;
+    dev.next_handle += 1;
+    *pSemaphore = handle;
+    VkResult::VK_SUCCESS
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vkDestroySemaphore(
+    _device: VkDevice,
+    _semaphore: VkSemaphore,
+    _pAllocator: *const c_void,
+) {
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vkCreateFence(
+    device: VkDevice,
+    pCreateInfo: *const VkFenceCreateInfo,
+    _pAllocator: *const c_void,
+    pFence: *mut VkFence,
+) -> VkResult {
+    if device.is_null() || pFence.is_null() {
+        return VkResult::VK_ERROR_INITIALIZATION_FAILED;
+    }
+    let dev = &mut *(device as *mut Device);
+    let signaled = if !pCreateInfo.is_null() {
+        ((*pCreateInfo).flags & VK_FENCE_CREATE_SIGNALED_BIT) != 0
+    } else {
+        false
+    };
+    let handle = dev.next_handle;
+    dev.next_handle += 1;
+    dev.fences.insert(handle, signaled);
+    *pFence = handle;
+    VkResult::VK_SUCCESS
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vkDestroyFence(
+    device: VkDevice,
+    fence: VkFence,
+    _pAllocator: *const c_void,
+) {
+    if !device.is_null() {
+        let dev = &mut *(device as *mut Device);
+        dev.fences.remove(&fence);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vkWaitForFences(
+    _device: VkDevice,
+    _fenceCount: u32,
+    _pFences: *const VkFence,
+    _waitAll: VkBool32,
+    _timeout: u64,
+) -> VkResult {
+    VkResult::VK_SUCCESS
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vkResetFences(
+    device: VkDevice,
+    fenceCount: u32,
+    pFences: *const VkFence,
+) -> VkResult {
+    if device.is_null() {
+        return VkResult::VK_ERROR_INITIALIZATION_FAILED;
+    }
+    let dev = &mut *(device as *mut Device);
+    if !pFences.is_null() {
+        for i in 0..fenceCount as usize {
+            let f = *pFences.add(i);
+            dev.fences.insert(f, false);
+        }
+    }
+    VkResult::VK_SUCCESS
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vkGetFenceStatus(device: VkDevice, fence: VkFence) -> VkResult {
+    if device.is_null() {
+        return VkResult::VK_ERROR_INITIALIZATION_FAILED;
+    }
+    let dev = &*(device as *const Device);
+    if dev.fences.get(&fence).copied().unwrap_or(true) {
+        VkResult::VK_SUCCESS
+    } else {
+        VkResult::VK_NOT_READY
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vkCreateSampler(
+    device: VkDevice,
+    _pCreateInfo: *const c_void,
+    _pAllocator: *const c_void,
+    pSampler: *mut VkSampler,
+) -> VkResult {
+    if device.is_null() || pSampler.is_null() {
+        return VkResult::VK_ERROR_INITIALIZATION_FAILED;
+    }
+    let dev = &mut *(device as *mut Device);
+    let handle = dev.next_handle;
+    dev.next_handle += 1;
+    *pSampler = handle;
+    VkResult::VK_SUCCESS
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vkDestroySampler(
+    _device: VkDevice,
+    _sampler: VkSampler,
+    _pAllocator: *const c_void,
+) {
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vkCreateDescriptorSetLayout(
+    device: VkDevice,
+    _pCreateInfo: *const c_void,
+    _pAllocator: *const c_void,
+    pSetLayout: *mut VkDescriptorSetLayout,
+) -> VkResult {
+    if device.is_null() || pSetLayout.is_null() {
+        return VkResult::VK_ERROR_INITIALIZATION_FAILED;
+    }
+    let dev = &mut *(device as *mut Device);
+    let handle = dev.next_handle;
+    dev.next_handle += 1;
+    *pSetLayout = handle;
+    VkResult::VK_SUCCESS
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vkDestroyDescriptorSetLayout(
+    _device: VkDevice,
+    _descriptorSetLayout: VkDescriptorSetLayout,
+    _pAllocator: *const c_void,
+) {
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vkCreateDescriptorPool(
+    device: VkDevice,
+    _pCreateInfo: *const c_void,
+    _pAllocator: *const c_void,
+    pDescriptorPool: *mut VkDescriptorPool,
+) -> VkResult {
+    if device.is_null() || pDescriptorPool.is_null() {
+        return VkResult::VK_ERROR_INITIALIZATION_FAILED;
+    }
+    let dev = &mut *(device as *mut Device);
+    let handle = dev.next_handle;
+    dev.next_handle += 1;
+    *pDescriptorPool = handle;
+    VkResult::VK_SUCCESS
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vkDestroyDescriptorPool(
+    _device: VkDevice,
+    _descriptorPool: VkDescriptorPool,
+    _pAllocator: *const c_void,
+) {
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vkAllocateDescriptorSets(
+    device: VkDevice,
+    pAllocateInfo: *const c_void,
+    pDescriptorSets: *mut VkDescriptorSet,
+) -> VkResult {
+    if device.is_null() || pAllocateInfo.is_null() || pDescriptorSets.is_null() {
+        return VkResult::VK_ERROR_INITIALIZATION_FAILED;
+    }
+    #[repr(C)]
+    struct AllocInfoHeader {
+        s_type: VkStructureType,
+        p_next: *const c_void,
+        descriptor_pool: VkDescriptorPool,
+        descriptor_set_count: u32,
+    }
+    let dev = &mut *(device as *mut Device);
+    let info = &*(pAllocateInfo as *const AllocInfoHeader);
+    for i in 0..info.descriptor_set_count as usize {
+        let handle = dev.next_handle;
+        dev.next_handle += 1;
+        *pDescriptorSets.add(i) = handle;
+    }
+    VkResult::VK_SUCCESS
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vkFreeDescriptorSets(
+    _device: VkDevice,
+    _descriptorPool: VkDescriptorPool,
+    _descriptorSetCount: u32,
+    _pDescriptorSets: *const VkDescriptorSet,
+) -> VkResult {
+    VkResult::VK_SUCCESS
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vkUpdateDescriptorSets(
+    _device: VkDevice,
+    _descriptorWriteCount: u32,
+    _pDescriptorWrites: *const c_void,
+    _descriptorCopyCount: u32,
+    _pDescriptorCopies: *const c_void,
+) {
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vkCmdBindDescriptorSets(
+    _commandBuffer: VkCommandBuffer,
+    _pipelineBindPoint: VkPipelineBindPoint,
+    _layout: VkPipelineLayout,
+    _firstSet: u32,
+    _descriptorSetCount: u32,
+    _pDescriptorSets: *const VkDescriptorSet,
+    _dynamicOffsetCount: u32,
+    _pDynamicOffsets: *const u32,
+) {
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vkCreatePipelineCache(
+    device: VkDevice,
+    _pCreateInfo: *const c_void,
+    _pAllocator: *const c_void,
+    pPipelineCache: *mut VkPipelineCache,
+) -> VkResult {
+    if device.is_null() || pPipelineCache.is_null() {
+        return VkResult::VK_ERROR_INITIALIZATION_FAILED;
+    }
+    let dev = &mut *(device as *mut Device);
+    let handle = dev.next_handle;
+    dev.next_handle += 1;
+    *pPipelineCache = handle;
+    VkResult::VK_SUCCESS
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vkDestroyPipelineCache(
+    _device: VkDevice,
+    _pipelineCache: VkPipelineCache,
+    _pAllocator: *const c_void,
+) {
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vkResetCommandBuffer(
+    commandBuffer: VkCommandBuffer,
+    _flags: VkFlags,
+) -> VkResult {
+    if commandBuffer.is_null() {
+        return VkResult::VK_ERROR_INITIALIZATION_FAILED;
+    }
+    let cb = &mut *(commandBuffer as *mut CommandBufferHandle);
+    cb.commands.ops.clear();
+    VkResult::VK_SUCCESS
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vkResetCommandPool(
+    _device: VkDevice,
+    _commandPool: VkCommandPool,
+    _flags: VkFlags,
+) -> VkResult {
+    VkResult::VK_SUCCESS
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vkCmdPipelineBarrier(
+    _commandBuffer: VkCommandBuffer,
+    _srcStageMask: VkFlags,
+    _dstStageMask: VkFlags,
+    _dependencyFlags: VkFlags,
+    _memoryBarrierCount: u32,
+    _pMemoryBarriers: *const c_void,
+    _bufferMemoryBarrierCount: u32,
+    _pBufferMemoryBarriers: *const c_void,
+    _imageMemoryBarrierCount: u32,
+    _pImageMemoryBarriers: *const c_void,
+) {
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vkCmdCopyBufferToImage(
+    commandBuffer: VkCommandBuffer,
+    srcBuffer: VkBuffer,
+    dstImage: VkImage,
+    _dstImageLayout: u32,
+    regionCount: u32,
+    pRegions: *const VkBufferImageCopy,
+) {
+    if commandBuffer.is_null() || pRegions.is_null() || regionCount == 0 {
+        return;
+    }
+    let cb = &mut *(commandBuffer as *mut CommandBufferHandle);
+    let dev = &*(cb.device as *const Device);
+    let Some(src_b) = dev.buffers.get(&srcBuffer) else {
+        return;
+    };
+    let Some(dst_i) = dev.images.get(&dstImage) else {
+        return;
+    };
+    let region = &*pRegions;
+    cb.commands.ops.push(Cmd::CopyBufferToImage {
+        src: src_b.hal_id,
+        dst: dst_i.hal_id,
+        extent: (region.imageExtent.width, region.imageExtent.height),
+    });
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vkCmdCopyImageToBuffer(
+    commandBuffer: VkCommandBuffer,
+    srcImage: VkImage,
+    _srcImageLayout: u32,
+    dstBuffer: VkBuffer,
+    regionCount: u32,
+    pRegions: *const VkBufferImageCopy,
+) {
+    if commandBuffer.is_null() || pRegions.is_null() || regionCount == 0 {
+        return;
+    }
+    let cb = &mut *(commandBuffer as *mut CommandBufferHandle);
+    let dev = &*(cb.device as *const Device);
+    let Some(src_i) = dev.images.get(&srcImage) else {
+        return;
+    };
+    let Some(dst_b) = dev.buffers.get(&dstBuffer) else {
+        return;
+    };
+    cb.commands.ops.push(Cmd::CopyImageToBuffer {
+        src: src_i.hal_id,
+        dst: dst_b.hal_id,
+    });
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vkCmdClearColorImage(
+    commandBuffer: VkCommandBuffer,
+    image: VkImage,
+    _imageLayout: u32,
+    pColor: *const VkClearColorValue,
+    _rangeCount: u32,
+    _pRanges: *const c_void,
+) {
+    if commandBuffer.is_null() || pColor.is_null() {
+        return;
+    }
+    let cb = &mut *(commandBuffer as *mut CommandBufferHandle);
+    let dev = &*(cb.device as *const Device);
+    let Some(img_binding) = dev.images.get(&image) else {
+        return;
+    };
+    cb.commands.ops.push(Cmd::BindAttachments {
+        color: Some(img_binding.hal_id),
+        depth: None,
+        stencil: None,
+    });
+    cb.commands.ops.push(Cmd::ClearAttachments {
+        color: (*pColor).float32,
+        depth: 1.0,
+        stencil: 0,
+        mask: 1,
+    });
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vkCmdPushConstants(
+    commandBuffer: VkCommandBuffer,
+    _layout: VkPipelineLayout,
+    _stageFlags: VkFlags,
+    offset: u32,
+    size: u32,
+    pValues: *const c_void,
+) {
+    if commandBuffer.is_null() || pValues.is_null() {
+        return;
+    }
+    let cb = &mut *(commandBuffer as *mut CommandBufferHandle);
+    let mut data = [0u8; 256];
+    let start = (offset as usize).min(256);
+    let count = (size as usize).min(256 - start);
+    if count > 0 {
+        core::ptr::copy_nonoverlapping(pValues as *const u8, data[start..].as_mut_ptr(), count);
+    }
+    cb.commands.ops.push(Cmd::PushConstants { data });
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vkFlushMappedMemoryRanges(
+    _device: VkDevice,
+    _memoryRangeCount: u32,
+    _pMemoryRanges: *const VkMappedMemoryRange,
+) -> VkResult {
+    VkResult::VK_SUCCESS
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vkInvalidateMappedMemoryRanges(
+    _device: VkDevice,
+    _memoryRangeCount: u32,
+    _pMemoryRanges: *const VkMappedMemoryRange,
+) -> VkResult {
     VkResult::VK_SUCCESS
 }
 
@@ -1790,6 +2975,252 @@ mod tests {
             vkDestroyImage(device, image, ptr::null());
             vkDestroyCommandPool(device, pool, ptr::null());
             // `device_box` and `instance_box` are owned by this test and dropped at scope end.
+        }
+    }
+
+    #[test]
+    fn test_wsi_extensions_and_headless_swapchain_lifecycle() {
+        unsafe {
+            let mut ext_count = 0u32;
+            assert_eq!(
+                vkEnumerateInstanceExtensionProperties(
+                    ptr::null(),
+                    &mut ext_count,
+                    ptr::null_mut()
+                ),
+                VkResult::VK_SUCCESS
+            );
+            assert_eq!(ext_count, 4);
+
+            let mut dev_ext_count = 0u32;
+            assert_eq!(
+                vkEnumerateDeviceExtensionProperties(
+                    ptr::null_mut(),
+                    ptr::null(),
+                    &mut dev_ext_count,
+                    ptr::null_mut()
+                ),
+                VkResult::VK_SUCCESS
+            );
+            assert_eq!(dev_ext_count, 1);
+
+            let mut device_box = create_device_inner();
+            let device = &mut *device_box as *mut Device as VkDevice;
+
+            let sc_info = VkSwapchainCreateInfoKHR {
+                sType: VkStructureType::VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
+                pNext: ptr::null(),
+                flags: 0,
+                surface: 0,
+                minImageCount: 2,
+                imageFormat: VkFormat::VK_FORMAT_B8G8R8A8_UNORM,
+                imageColorSpace: VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,
+                imageExtent: VkExtent2D {
+                    width: 64,
+                    height: 64,
+                },
+                imageArrayLayers: 1,
+                imageUsage: VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                imageSharingMode: 0,
+                queueFamilyIndexCount: 0,
+                pQueueFamilyIndices: ptr::null(),
+                preTransform: VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR,
+                compositeAlpha: VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
+                presentMode: VK_PRESENT_MODE_FIFO_KHR,
+                clipped: VK_TRUE,
+                oldSwapchain: 0,
+            };
+            let mut sc = 0;
+            assert_eq!(
+                vkCreateSwapchainKHR(device, &sc_info, ptr::null(), &mut sc),
+                VkResult::VK_SUCCESS
+            );
+
+            let mut img_count = 0u32;
+            assert_eq!(
+                vkGetSwapchainImagesKHR(device, sc, &mut img_count, ptr::null_mut()),
+                VkResult::VK_SUCCESS
+            );
+            assert_eq!(img_count, 2);
+            let mut imgs = [0u64; 2];
+            assert_eq!(
+                vkGetSwapchainImagesKHR(device, sc, &mut img_count, imgs.as_mut_ptr()),
+                VkResult::VK_SUCCESS
+            );
+
+            let mut fence = 0;
+            let f_info = VkFenceCreateInfo {
+                sType: VkStructureType::VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+                pNext: ptr::null(),
+                flags: 0,
+            };
+            assert_eq!(
+                vkCreateFence(device, &f_info, ptr::null(), &mut fence),
+                VkResult::VK_SUCCESS
+            );
+            assert_eq!(vkGetFenceStatus(device, fence), VkResult::VK_NOT_READY);
+
+            let mut idx0 = 99;
+            assert_eq!(
+                vkAcquireNextImageKHR(device, sc, u64::MAX, 0, fence, &mut idx0),
+                VkResult::VK_SUCCESS
+            );
+            assert_eq!(idx0, 0);
+            assert_eq!(vkGetFenceStatus(device, fence), VkResult::VK_SUCCESS);
+            assert_eq!(vkResetFences(device, 1, &fence), VkResult::VK_SUCCESS);
+            assert_eq!(vkGetFenceStatus(device, fence), VkResult::VK_NOT_READY);
+
+            let mut queue = ptr::null_mut();
+            vkGetDeviceQueue(device, 0, 0, &mut queue);
+            let present = VkPresentInfoKHR {
+                sType: VkStructureType::VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+                pNext: ptr::null(),
+                waitSemaphoreCount: 0,
+                pWaitSemaphores: ptr::null(),
+                swapchainCount: 1,
+                pSwapchains: &sc,
+                pImageIndices: &idx0,
+                pResults: ptr::null_mut(),
+            };
+            assert_eq!(vkQueuePresentKHR(queue, &present), VkResult::VK_SUCCESS);
+
+            vkDestroyFence(device, fence, ptr::null());
+            vkDestroySwapchainKHR(device, sc, ptr::null());
+        }
+    }
+
+    #[test]
+    fn test_mapped_memory_buffer_copy_roundtrip() {
+        unsafe {
+            let mut device_box = create_device_inner();
+            let device = &mut *device_box as *mut Device as VkDevice;
+
+            let img_info = VkImageCreateInfo {
+                sType: VkStructureType::VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+                pNext: ptr::null(),
+                flags: 0,
+                imageType: 2,
+                format: VkFormat::VK_FORMAT_R8G8B8A8_UNORM,
+                extent: VkExtent3D {
+                    width: 4,
+                    height: 4,
+                    depth: 1,
+                },
+                mipLevels: 1,
+                arrayLayers: 1,
+                samples: 1,
+                tiling: 0,
+                usage: VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                sharingMode: 0,
+                queueFamilyIndexCount: 0,
+                pQueueFamilyIndices: ptr::null(),
+                initialLayout: 0,
+            };
+            let mut img = 0;
+            assert_eq!(
+                vkCreateImage(device, &img_info, ptr::null(), &mut img),
+                VkResult::VK_SUCCESS
+            );
+
+            let buf_info = VkBufferCreateInfo {
+                sType: VkStructureType::VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+                pNext: ptr::null(),
+                flags: 0,
+                size: 64,
+                usage: VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                sharingMode: 0,
+                queueFamilyIndexCount: 0,
+                pQueueFamilyIndices: ptr::null(),
+            };
+            let mut buf = 0;
+            assert_eq!(
+                vkCreateBuffer(device, &buf_info, ptr::null(), &mut buf),
+                VkResult::VK_SUCCESS
+            );
+
+            let alloc_info = VkMemoryAllocateInfo {
+                sType: VkStructureType::VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                pNext: ptr::null(),
+                allocationSize: 64,
+                memoryTypeIndex: 0,
+            };
+            let mut mem = 0;
+            assert_eq!(
+                vkAllocateMemory(device, &alloc_info, ptr::null(), &mut mem),
+                VkResult::VK_SUCCESS
+            );
+            assert_eq!(
+                vkBindBufferMemory(device, buf, mem, 0),
+                VkResult::VK_SUCCESS
+            );
+
+            let mut pool = 0;
+            let cp_info = VkCommandPoolCreateInfo {
+                sType: VkStructureType::VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+                pNext: ptr::null(),
+                flags: 0,
+                queueFamilyIndex: 0,
+            };
+            assert_eq!(
+                vkCreateCommandPool(device, &cp_info, ptr::null(), &mut pool),
+                VkResult::VK_SUCCESS
+            );
+            let mut cmd = ptr::null_mut();
+            let cb_info = VkCommandBufferAllocateInfo {
+                sType: VkStructureType::VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+                pNext: ptr::null(),
+                commandPool: pool,
+                level: VkCommandBufferLevel::VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+                commandBufferCount: 1,
+            };
+            assert_eq!(
+                vkAllocateCommandBuffers(device, &cb_info, &mut cmd),
+                VkResult::VK_SUCCESS
+            );
+            assert_eq!(vkBeginCommandBuffer(cmd, ptr::null()), VkResult::VK_SUCCESS);
+
+            let clear = VkClearColorValue {
+                float32: [1.0, 0.5, 0.0, 1.0],
+            };
+            vkCmdClearColorImage(cmd, img, 0, &clear, 0, ptr::null());
+            let region = VkBufferImageCopy {
+                imageExtent: VkExtent3D {
+                    width: 4,
+                    height: 4,
+                    depth: 1,
+                },
+                ..Default::default()
+            };
+            vkCmdCopyImageToBuffer(cmd, img, 0, buf, 1, &region);
+            assert_eq!(vkEndCommandBuffer(cmd), VkResult::VK_SUCCESS);
+
+            let mut queue = ptr::null_mut();
+            vkGetDeviceQueue(device, 0, 0, &mut queue);
+            let submit = VkSubmitInfo {
+                sType: VkStructureType::VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                pNext: ptr::null(),
+                waitSemaphoreCount: 0,
+                pWaitSemaphores: ptr::null(),
+                pWaitDstStageMask: ptr::null(),
+                commandBufferCount: 1,
+                pCommandBuffers: &cmd,
+                signalSemaphoreCount: 0,
+                pSignalSemaphores: ptr::null(),
+            };
+            assert_eq!(vkQueueSubmit(queue, 1, &submit, 0), VkResult::VK_SUCCESS);
+
+            let mut ptr_out: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                vkMapMemory(device, mem, 0, 64, 0, &mut ptr_out),
+                VkResult::VK_SUCCESS
+            );
+            let mapped = core::slice::from_raw_parts(ptr_out as *const u8, 64);
+            assert_eq!(&mapped[0..4], &[255, 128, 0, 255]);
+
+            vkDestroyCommandPool(device, pool, ptr::null());
+            vkDestroyBuffer(device, buf, ptr::null());
+            vkFreeMemory(device, mem, ptr::null());
+            vkDestroyImage(device, img, ptr::null());
         }
     }
 }

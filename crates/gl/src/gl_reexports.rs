@@ -1089,3 +1089,195 @@ pub unsafe extern "C" fn glDeleteQueries(n: GLsizei, ids: *const GLuint) {
 pub unsafe extern "C" fn glDeleteQueriesARB(n: GLsizei, ids: *const GLuint) {
     volt_gpu::gles::glDeleteQueriesARB(n, ids)
 }
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn glGenVertexArrays(n: GLsizei, arrays: *mut GLuint) {
+    volt_gpu::gles::glGenVertexArrays(n, arrays)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn glDeleteVertexArrays(n: GLsizei, arrays: *const GLuint) {
+    volt_gpu::gles::glDeleteVertexArrays(n, arrays)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn glBindVertexArray(array: GLuint) {
+    volt_gpu::gles::glBindVertexArray(array)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn glIsVertexArray(array: GLuint) -> GLboolean {
+    volt_gpu::gles::glIsVertexArray(array)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn glBindAttribLocation(program: GLuint, index: GLuint, name: *const GLchar) {
+    volt_gpu::gles::glBindAttribLocation(program, index, name)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn glBlendEquation(mode: GLenum) {
+    volt_gpu::gles::glBlendEquation(mode)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn glBlendEquationSeparate(modeRGB: GLenum, modeAlpha: GLenum) {
+    volt_gpu::gles::glBlendEquationSeparate(modeRGB, modeAlpha)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn glPolygonMode(face: GLenum, mode: GLenum) {
+    volt_gpu::gles::glPolygonMode(face, mode)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn glDrawBuffer(mode: GLenum) {
+    volt_gpu::gles::glDrawBuffer(mode)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn glReadBuffer(mode: GLenum) {
+    volt_gpu::gles::glReadBuffer(mode)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn glDrawElementsBaseVertex(
+    mode: GLenum,
+    count: GLsizei,
+    type_: GLenum,
+    indices: *const c_void,
+    basevertex: GLint,
+) {
+    volt_gpu::gles::glDrawElementsBaseVertex(mode, count, type_, indices, basevertex)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn glGetStringi(name: GLenum, index: GLuint) -> *const GLubyte {
+    volt_gpu::gles::glGetStringi(name, index)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn glIsBuffer(buffer: GLuint) -> GLboolean {
+    volt_gpu::gles::glIsBuffer(buffer)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn glIsTexture(texture: GLuint) -> GLboolean {
+    volt_gpu::gles::glIsTexture(texture)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn glIsProgram(program: GLuint) -> GLboolean {
+    volt_gpu::gles::glIsProgram(program)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn glIsShader(shader: GLuint) -> GLboolean {
+    volt_gpu::gles::glIsShader(shader)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn glUniform1fv(location: GLint, count: GLsizei, value: *const GLfloat) {
+    volt_gpu::gles::glUniform1fv(location, count, value)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn glUniform2fv(location: GLint, count: GLsizei, value: *const GLfloat) {
+    volt_gpu::gles::glUniform2fv(location, count, value)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn glUniform3fv(location: GLint, count: GLsizei, value: *const GLfloat) {
+    volt_gpu::gles::glUniform3fv(location, count, value)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn glUniform4fv(location: GLint, count: GLsizei, value: *const GLfloat) {
+    volt_gpu::gles::glUniform4fv(location, count, value)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn glUniformMatrix3fv(
+    location: GLint,
+    count: GLsizei,
+    transpose: GLboolean,
+    value: *const GLfloat,
+) {
+    volt_gpu::gles::glUniformMatrix3fv(location, count, transpose, value)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn glGetActiveUniform(
+    program: GLuint,
+    index: GLuint,
+    buf_size: GLsizei,
+    length: *mut GLsizei,
+    size: *mut GLint,
+    type_: *mut GLenum,
+    name: *mut GLchar,
+) {
+    volt_gpu::gles::glGetActiveUniform(program, index, buf_size, length, size, type_, name)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn glGetActiveAttrib(
+    program: GLuint,
+    index: GLuint,
+    buf_size: GLsizei,
+    length: *mut GLsizei,
+    size: *mut GLint,
+    type_: *mut GLenum,
+    name: *mut GLchar,
+) {
+    volt_gpu::gles::glGetActiveAttrib(program, index, buf_size, length, size, type_, name)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn glVertex2fv(v: *const GLfloat) {
+    volt_gpu::gles::glVertex2fv(v)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn glVertex3fv(v: *const GLfloat) {
+    volt_gpu::gles::glVertex3fv(v)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn glVertex2i(x: GLint, y: GLint) {
+    volt_gpu::gles::glVertex2i(x, y)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn glVertex3i(x: GLint, y: GLint, z: GLint) {
+    volt_gpu::gles::glVertex3i(x, y, z)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn glNormal3fv(v: *const GLfloat) {
+    volt_gpu::gles::glNormal3fv(v)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn glRectf(x1: GLfloat, y1: GLfloat, x2: GLfloat, y2: GLfloat) {
+    volt_gpu::gles::glRectf(x1, y1, x2, y2)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn glGenSamplers(n: GLsizei, samplers: *mut GLuint) {
+    volt_gpu::gles::glGenSamplers(n, samplers)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn glDeleteSamplers(n: GLsizei, samplers: *const GLuint) {
+    volt_gpu::gles::glDeleteSamplers(n, samplers)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn glBindSampler(unit: GLuint, sampler: GLuint) {
+    volt_gpu::gles::glBindSampler(unit, sampler)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn glSamplerParameteri(sampler: GLuint, pname: GLenum, param: GLint) {
+    volt_gpu::gles::glSamplerParameteri(sampler, pname, param)
+}

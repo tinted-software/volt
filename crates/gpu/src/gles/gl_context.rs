@@ -3,7 +3,7 @@
 use crate::gles::display_list::{DisplayList, DisplayListOp, DisplayListRegistry, VertexData};
 use crate::gles::matrix::{Mat4, MatrixMode, MatrixStack};
 use crate::gles::pipeline::PipelineKey;
-use crate::gles::shader::FixedFunctionUniforms;
+use crate::gles::shader::{FixedFunctionUniforms, ProgramObject, ShaderObject};
 use crate::gles::sync::Mutex;
 use crate::gles::texture::{TextureManager, TextureObject};
 use crate::gles::types::*;
@@ -69,6 +69,37 @@ pub fn set_current_gl_context(ctx: Option<Arc<Mutex<GlContext>>>) {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct VertexAttribArray {
+    pub enabled: bool,
+    pub size: GLint,
+    pub type_: GLenum,
+    pub normalized: bool,
+    pub stride: GLsizei,
+    pub pointer: usize,
+    pub vbo_binding: GLuint,
+}
+
+impl Default for VertexAttribArray {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            size: 4,
+            type_: GL_FLOAT,
+            normalized: false,
+            stride: 0,
+            pointer: 0,
+            vbo_binding: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct VertexArrayObject {
+    pub attribs: [VertexAttribArray; 16],
+    pub element_array_buffer: GLuint,
+}
+
 pub struct GlContext {
     pub id: u32,
     /// Owned by the context: every access already happens under the
@@ -117,6 +148,24 @@ pub struct GlContext {
     pub element_array_buffer_binding: GLuint,
     pub buffers: hashbrown::HashMap<GLuint, Vec<u8>>,
     pub next_buffer_id: GLuint,
+
+    // Shaders, programs, VAOs & Desktop GL state
+    pub shaders: hashbrown::HashMap<GLuint, ShaderObject>,
+    pub next_shader_id: GLuint,
+    pub programs: hashbrown::HashMap<GLuint, ProgramObject>,
+    pub next_program_id: GLuint,
+    pub current_program: GLuint,
+    pub vaos: hashbrown::HashMap<GLuint, VertexArrayObject>,
+    pub next_vao_id: GLuint,
+    pub vao_binding: GLuint,
+    pub blend_equation_rgb: GLenum,
+    pub blend_equation_alpha: GLenum,
+    pub polygon_mode: [GLenum; 2],
+    pub samplers: hashbrown::HashMap<GLuint, ()>,
+    pub next_sampler_id: GLuint,
+    pub bound_samplers: [GLuint; 8],
+    pub is_desktop_gl: bool,
+    pub client_version: i32,
 
     // Server enables
     pub texture_2d_enabled: bool,
@@ -256,6 +305,26 @@ impl GlContext {
             element_array_buffer_binding: 0,
             buffers: hashbrown::HashMap::new(),
             next_buffer_id: 1,
+            shaders: hashbrown::HashMap::new(),
+            next_shader_id: 1,
+            programs: hashbrown::HashMap::new(),
+            next_program_id: 1,
+            current_program: 0,
+            vaos: {
+                let mut m = hashbrown::HashMap::new();
+                m.insert(0, VertexArrayObject::default());
+                m
+            },
+            next_vao_id: 1,
+            vao_binding: 0,
+            blend_equation_rgb: GL_FUNC_ADD,
+            blend_equation_alpha: GL_FUNC_ADD,
+            polygon_mode: [GL_FILL, GL_FILL],
+            samplers: hashbrown::HashMap::new(),
+            next_sampler_id: 1,
+            bound_samplers: [0; 8],
+            is_desktop_gl: false,
+            client_version: 1,
             texture_2d_enabled: false,
             texenv_mode: [GL_MODULATE; 2],
             texenv_color: [[0.0; 4]; 2],
@@ -375,9 +444,30 @@ impl GlContext {
         }
     }
 
+    pub fn active_vao(&self) -> &VertexArrayObject {
+        self.vaos
+            .get(&self.vao_binding)
+            .unwrap_or_else(|| self.vaos.get(&0).expect("default VAO 0"))
+    }
+
+    pub fn active_vao_mut(&mut self) -> &mut VertexArrayObject {
+        let id = self.vao_binding;
+        self.vaos.entry(id).or_default()
+    }
+
     pub fn element_base(&self, pointer: *const c_void) -> Option<*const u8> {
-        if self.element_array_buffer_binding != 0 {
-            let buf = self.buffers.get(&self.element_array_buffer_binding)?;
+        let ebo = if self.vao_binding != 0 {
+            let v_ebo = self.active_vao().element_array_buffer;
+            if v_ebo != 0 {
+                v_ebo
+            } else {
+                self.element_array_buffer_binding
+            }
+        } else {
+            self.element_array_buffer_binding
+        };
+        if ebo != 0 {
+            let buf = self.buffers.get(&ebo)?;
             let off = pointer as usize;
             if off > buf.len() {
                 return None;
@@ -388,6 +478,173 @@ impl GlContext {
         } else {
             None
         }
+    }
+
+    unsafe fn read_generic_attrib(&self, attrib: &VertexAttribArray, index: usize) -> [f32; 4] {
+        let mut out = [0.0, 0.0, 0.0, 1.0];
+        if !attrib.enabled {
+            return out;
+        }
+        let base = if attrib.vbo_binding != 0 {
+            let Some(buf) = self.buffers.get(&attrib.vbo_binding) else {
+                return out;
+            };
+            if attrib.pointer > buf.len() {
+                return out;
+            }
+            buf.as_ptr().add(attrib.pointer)
+        } else if attrib.pointer != 0 {
+            attrib.pointer as *const u8
+        } else {
+            return out;
+        };
+
+        let elem_size = match attrib.type_ {
+            GL_BYTE | GL_UNSIGNED_BYTE => 1usize,
+            GL_SHORT | GL_UNSIGNED_SHORT => 2usize,
+            _ => 4usize,
+        };
+        let count = (attrib.size as usize).clamp(1, 4);
+        let stride = if attrib.stride > 0 {
+            attrib.stride as usize
+        } else {
+            count * elem_size
+        };
+        let ptr = base.add(index * stride);
+        for (c, dst) in out.iter_mut().enumerate().take(count) {
+            *dst = match attrib.type_ {
+                GL_UNSIGNED_BYTE => {
+                    let v = *ptr.add(c);
+                    if attrib.normalized {
+                        v as f32 / 255.0
+                    } else {
+                        v as f32
+                    }
+                }
+                GL_BYTE => {
+                    let v = *(ptr.add(c) as *const i8);
+                    if attrib.normalized {
+                        (v as f32 / 127.0).max(-1.0)
+                    } else {
+                        v as f32
+                    }
+                }
+                GL_UNSIGNED_SHORT => {
+                    let v = core::ptr::read_unaligned(ptr.add(c * 2) as *const u16);
+                    if attrib.normalized {
+                        v as f32 / 65535.0
+                    } else {
+                        v as f32
+                    }
+                }
+                GL_SHORT => {
+                    let v = core::ptr::read_unaligned(ptr.add(c * 2) as *const i16);
+                    if attrib.normalized {
+                        (v as f32 / 32767.0).max(-1.0)
+                    } else {
+                        v as f32
+                    }
+                }
+                _ => core::ptr::read_unaligned(ptr.add(c * 4) as *const f32),
+            };
+        }
+        out
+    }
+
+    pub unsafe fn draw_programmable(
+        &mut self,
+        mode: GLenum,
+        first: usize,
+        count: usize,
+        indices: Option<&[u32]>,
+    ) {
+        let Some(prog) = self.programs.get(&self.current_program).cloned() else {
+            return;
+        };
+        let vao = self.active_vao().clone();
+        let pos_loc = prog.position_attrib_location().unwrap_or(0);
+        let col_loc = prog.color_attrib_location();
+        let uv_loc = prog.texcoord_attrib_location();
+        let mvp = prog
+            .mvp_mat4()
+            .map(|m| glam::Mat4::from_cols_array(&m))
+            .unwrap_or(glam::Mat4::IDENTITY);
+        let sampler_unit = prog.sampler_unit();
+
+        let (vertex_indices, draw_indices): (Vec<usize>, Option<Vec<u32>>) =
+            if let Some(inds) = indices {
+                let mut remap = Vec::new();
+                let mut unique = Vec::new();
+                let mut remapped = Vec::with_capacity(inds.len());
+                for &idx in inds {
+                    let needed = idx as usize + 1;
+                    if remap.len() < needed {
+                        remap.resize(needed, u32::MAX);
+                    }
+                    let slot = &mut remap[idx as usize];
+                    if *slot == u32::MAX {
+                        *slot = unique.len() as u32;
+                        unique.push(idx as usize);
+                    }
+                    remapped.push(*slot);
+                }
+                (unique, Some(remapped))
+            } else {
+                ((first..first + count).collect(), None)
+            };
+
+        let mut transformed = Vec::with_capacity(vertex_indices.len());
+        for idx in vertex_indices {
+            let p = if pos_loc < 16 {
+                self.read_generic_attrib(&vao.attribs[pos_loc], idx)
+            } else {
+                [0.0, 0.0, 0.0, 1.0]
+            };
+            let pos_size = if pos_loc < 16 {
+                vao.attribs[pos_loc].size
+            } else {
+                3
+            };
+            let p_vec = glam::Vec4::new(
+                p[0],
+                p[1],
+                if pos_size >= 3 { p[2] } else { 0.0 },
+                if pos_size >= 4 { p[3] } else { 1.0 },
+            );
+            let clip = mvp.mul_vec4(p_vec);
+
+            let color = if let Some(loc) = col_loc
+                && loc < 16
+                && vao.attribs[loc].enabled
+            {
+                self.read_generic_attrib(&vao.attribs[loc], idx)
+            } else {
+                [1.0, 1.0, 1.0, 1.0]
+            };
+
+            let uv = if let Some(loc) = uv_loc
+                && loc < 16
+                && vao.attribs[loc].enabled
+            {
+                let t = self.read_generic_attrib(&vao.attribs[loc], idx);
+                [t[0], t[1]]
+            } else {
+                [0.0, 0.0]
+            };
+
+            transformed.push(crate::raster::Vertex {
+                pos: [clip.x, clip.y, clip.z, clip.w],
+                color,
+                tex0: uv,
+                tex1: [0.0, 0.0],
+                fog: 0.0,
+                _pad: 0.0,
+            });
+        }
+
+        let expanded_indices =
+            Self::expand_primitive_indices(mode, transformed.len(), draw_indices.as_deref());
+        self.submit_transformed_draw(mode, transformed, expanded_indices, sampler_unit);
     }
 
     pub unsafe fn read_vertex(&self, index: usize) -> VertexData {
@@ -656,73 +913,14 @@ impl GlContext {
             }
         }
 
-        let (final_vertices, final_indices): (&[VertexData], Option<alloc::borrow::Cow<[u32]>>) =
-            if mode == GL_QUADS && indices.is_none() {
-                // Sequential quad expansion from packed vertex data.
-                let quad_count = vertices.len() / 4;
-                let mut inds = Vec::with_capacity(quad_count * 6);
-                for q in 0..quad_count as u32 {
-                    let base = q * 4;
-                    inds.push(base);
-                    inds.push(base + 1);
-                    inds.push(base + 2);
-                    inds.push(base);
-                    inds.push(base + 2);
-                    inds.push(base + 3);
-                }
-                (vertices, Some(alloc::borrow::Cow::Owned(inds)))
-            } else if mode == GL_QUADS {
-                // Indexed quads: expand from the actual index values so shared
-                // vertices between quads keep working with compacted gathers.
-                let inds = indices.unwrap_or(&[]);
-                let quad_count = inds.len() / 4;
-                let mut out = Vec::with_capacity(quad_count * 6);
-                for q in 0..quad_count {
-                    let b0 = inds[q * 4];
-                    let b1 = inds[q * 4 + 1];
-                    let b2 = inds[q * 4 + 2];
-                    let b3 = inds[q * 4 + 3];
-                    out.push(b0);
-                    out.push(b1);
-                    out.push(b2);
-                    out.push(b0);
-                    out.push(b2);
-                    out.push(b3);
-                }
-                (vertices, Some(alloc::borrow::Cow::Owned(out)))
-            } else if mode == GL_QUAD_STRIP && indices.is_none() {
-                let pairs = vertices.len() / 2;
-                let mut inds = Vec::with_capacity(pairs.saturating_sub(1) * 6);
-                for q in 0..pairs.saturating_sub(1) as u32 {
-                    let b = q * 2;
-                    inds.push(b);
-                    inds.push(b + 1);
-                    inds.push(b + 3);
-                    inds.push(b);
-                    inds.push(b + 3);
-                    inds.push(b + 2);
-                }
-                (vertices, Some(alloc::borrow::Cow::Owned(inds)))
-            } else if mode == GL_POLYGON && indices.is_none() {
-                let mut inds = Vec::with_capacity(vertices.len().saturating_sub(2) * 3);
-                for i in 1..vertices.len().saturating_sub(1) as u32 {
-                    inds.push(0);
-                    inds.push(i);
-                    inds.push(i + 1);
-                }
-                (vertices, Some(alloc::borrow::Cow::Owned(inds)))
-            } else if let Some(inds) = indices {
-                (vertices, Some(alloc::borrow::Cow::Borrowed(inds)))
-            } else {
-                (vertices, None)
-            };
+        let expanded_indices = Self::expand_primitive_indices(mode, vertices.len(), indices);
 
         let mv = self.modelview_stack.current.0;
         let proj = self.projection_stack.current.0;
         let mvp = proj.mul_mat4(&mv);
 
-        let mut transformed = Vec::with_capacity(final_vertices.len());
-        for v in final_vertices {
+        let mut transformed = Vec::with_capacity(vertices.len());
+        for v in vertices {
             // Transform position by MVP matrix
             let p = glam::Vec4::new(v.position[0], v.position[1], v.position[2], 1.0);
             let clip = mvp.mul_vec4(p);
@@ -778,7 +976,77 @@ impl GlContext {
             });
         }
 
-        // Create pipeline
+        self.submit_transformed_draw(mode, transformed, expanded_indices, None);
+    }
+
+    fn expand_primitive_indices(
+        mode: GLenum,
+        vertex_count: usize,
+        indices: Option<&[u32]>,
+    ) -> Option<Vec<u32>> {
+        if mode == GL_QUADS && indices.is_none() {
+            let quad_count = vertex_count / 4;
+            let mut inds = Vec::with_capacity(quad_count * 6);
+            for q in 0..quad_count as u32 {
+                let base = q * 4;
+                inds.push(base);
+                inds.push(base + 1);
+                inds.push(base + 2);
+                inds.push(base);
+                inds.push(base + 2);
+                inds.push(base + 3);
+            }
+            Some(inds)
+        } else if mode == GL_QUADS {
+            let inds = indices.unwrap_or(&[]);
+            let quad_count = inds.len() / 4;
+            let mut out = Vec::with_capacity(quad_count * 6);
+            for q in 0..quad_count {
+                let b0 = inds[q * 4];
+                let b1 = inds[q * 4 + 1];
+                let b2 = inds[q * 4 + 2];
+                let b3 = inds[q * 4 + 3];
+                out.push(b0);
+                out.push(b1);
+                out.push(b2);
+                out.push(b0);
+                out.push(b2);
+                out.push(b3);
+            }
+            Some(out)
+        } else if mode == GL_QUAD_STRIP && indices.is_none() {
+            let pairs = vertex_count / 2;
+            let mut inds = Vec::with_capacity(pairs.saturating_sub(1) * 6);
+            for q in 0..pairs.saturating_sub(1) as u32 {
+                let b = q * 2;
+                inds.push(b);
+                inds.push(b + 1);
+                inds.push(b + 3);
+                inds.push(b);
+                inds.push(b + 3);
+                inds.push(b + 2);
+            }
+            Some(inds)
+        } else if mode == GL_POLYGON && indices.is_none() {
+            let mut inds = Vec::with_capacity(vertex_count.saturating_sub(2) * 3);
+            for i in 1..vertex_count.saturating_sub(1) as u32 {
+                inds.push(0);
+                inds.push(i);
+                inds.push(i + 1);
+            }
+            Some(inds)
+        } else {
+            indices.map(|s| s.to_vec())
+        }
+    }
+
+    fn submit_transformed_draw(
+        &mut self,
+        mode: GLenum,
+        transformed: Vec<crate::raster::Vertex>,
+        expanded_indices: Option<Vec<u32>>,
+        programmable_tex_unit: Option<usize>,
+    ) {
         let key = self.build_pipeline_key(mode);
         let pipeline = crate::hal::Pipeline {
             topology: key.topology,
@@ -793,29 +1061,47 @@ impl GlContext {
             color_mask: key.color_mask,
         };
 
-        // Construct FragState with active texture and fragment settings
         let mut frag_state = crate::raster::FragState {
             texenv_mode: self.texenv_mode,
             texenv_color: self.texenv_color,
             ..Default::default()
         };
 
-        if self.texture_2d_enabled
-            && let Some(tex) = self.texture_manager.get_current_texture()
-            && let Some(level0) = tex.level_data.get(&0)
+        let tex_unit = if let Some(unit) = programmable_tex_unit {
+            Some(unit)
+        } else if self.texture_2d_enabled {
+            Some(self.texture_manager.active_unit)
+        } else {
+            None
+        };
+
+        if let Some(unit) = tex_unit
+            && unit < 8
         {
-            frag_state.textures[0] = crate::raster::SampledTexture {
-                data: level0.as_ptr(),
-                data_len: level0.len(),
-                width: tex.width,
-                height: tex.height,
-                format: tex.format,
-                min_filter: tex.min_filter,
-                mag_filter: tex.mag_filter,
-                wrap_s: tex.wrap_s,
-                wrap_t: tex.wrap_t,
-                enabled: true,
+            let tex_id = self.texture_manager.bound_textures[unit];
+            let tex_opt = if tex_id != 0 {
+                self.texture_manager.textures.get(&tex_id)
+            } else if programmable_tex_unit.is_none() {
+                self.texture_manager.default_white.as_ref()
+            } else {
+                None
             };
+            if let Some(tex) = tex_opt
+                && let Some(level0) = tex.level_data.get(&0)
+            {
+                frag_state.textures[0] = crate::raster::SampledTexture {
+                    data: level0.as_ptr(),
+                    data_len: level0.len(),
+                    width: tex.width,
+                    height: tex.height,
+                    format: tex.format,
+                    min_filter: tex.min_filter,
+                    mag_filter: tex.mag_filter,
+                    wrap_s: tex.wrap_s,
+                    wrap_t: tex.wrap_t,
+                    enabled: true,
+                };
+            }
         }
 
         frag_state.alpha_func = if self.alpha_test_enabled {
@@ -825,7 +1111,7 @@ impl GlContext {
         };
         frag_state.alpha_ref = self.alpha_ref;
 
-        if self.fog_enabled {
+        if self.fog_enabled && programmable_tex_unit.is_none() {
             frag_state.fog_mode = match self.fog_mode {
                 GL_LINEAR => 1,
                 GL_EXP => 2,
@@ -849,8 +1135,6 @@ impl GlContext {
             w: self.viewport.2.max(1) as u32,
             h: self.viewport.3.max(1) as u32,
         });
-        // Scissor state is emitted on every draw so a disable is represented
-        // in the command stream instead of leaking from a previous draw.
         self.command_buffer
             .push(crate::hal::Cmd::SetScissor(if self.scissor_test_enabled {
                 Some((
@@ -865,7 +1149,7 @@ impl GlContext {
 
         self.command_buffer.push(crate::hal::Cmd::DrawMesh {
             vertices: transformed,
-            indices: final_indices.map(|c| c.into_owned()),
+            indices: expanded_indices,
             pipeline,
         });
     }

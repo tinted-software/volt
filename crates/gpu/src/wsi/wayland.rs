@@ -419,23 +419,28 @@ impl ShmSwapchain {
     }
 }
 
-/// Double-buffered Wayland `wl_shm` presentation surface for a `wl_egl_window`.
+/// Double-buffered Wayland `wl_shm` presentation surface for either an EGL
+/// `wl_egl_window` or a raw Vulkan `wl_surface`.
 pub struct WaylandShmSurface {
     api: Box<WlClientApi>,
     display: *mut c_void,
     queue: *mut c_void,
     registry: *mut c_void,
     shm: *mut c_void,
-    egl_window: *mut WlEglWindow,
+    surface: *mut c_void,
+    egl_window: Option<*mut WlEglWindow>,
+    fixed_size: (u32, u32),
     swapchain: Option<ShmSwapchain>,
     frame_cb: *mut c_void,
     frame_done: Box<core::sync::atomic::AtomicBool>,
 }
 
-// SAFETY: Managed exclusively under the EGL surface mutex.
+// SAFETY: Managed exclusively under the EGL surface / Vulkan swapchain lock.
 unsafe impl Send for WaylandShmSurface {}
 
 impl WaylandShmSurface {
+    /// Create a Wayland `wl_shm` surface backed by an EGL `wl_egl_window`.
+    ///
     /// # Safety
     /// `display` must be a valid `wl_display *` and `egl_window` must be a valid
     /// `wl_egl_window *` that outlives this surface.
@@ -452,7 +457,33 @@ impl WaylandShmSurface {
         }
         let width = win_ref.width.max(1) as u32;
         let height = win_ref.height.max(1) as u32;
+        unsafe { Self::from_parts(display, win_ref.surface, Some(egl_window), width, height) }
+    }
 
+    /// Create a Wayland `wl_shm` surface directly from a `wl_display` and
+    /// `wl_surface` (used by Vulkan `VK_KHR_wayland_surface` swapchains).
+    ///
+    /// # Safety
+    /// `display` and `surface` must be valid Wayland proxies that outlive this surface.
+    pub unsafe fn from_raw_surface(
+        display: *mut c_void,
+        surface: *mut c_void,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, &'static str> {
+        if display.is_null() || surface.is_null() {
+            return Err("null wl_display or wl_surface");
+        }
+        unsafe { Self::from_parts(display, surface, None, width.max(1), height.max(1)) }
+    }
+
+    unsafe fn from_parts(
+        display: *mut c_void,
+        surface: *mut c_void,
+        egl_window: Option<*mut WlEglWindow>,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, &'static str> {
         let api = Box::new(unsafe { WlClientApi::load()? });
         let queue = unsafe { (api.display_create_queue)(display) };
         if queue.is_null() {
@@ -520,7 +551,9 @@ impl WaylandShmSurface {
             queue,
             registry,
             shm: bind_state.shm,
+            surface,
             egl_window,
+            fixed_size: (width, height),
             swapchain,
             frame_cb: ptr::null_mut(),
             frame_done: Box::new(core::sync::atomic::AtomicBool::new(true)),
@@ -528,8 +561,12 @@ impl WaylandShmSurface {
     }
 
     pub fn dimensions(&self) -> (u32, u32) {
-        let win = unsafe { &*self.egl_window };
-        (win.width.max(1) as u32, win.height.max(1) as u32)
+        if let Some(egl_window) = self.egl_window {
+            let win = unsafe { &*egl_window };
+            (win.width.max(1) as u32, win.height.max(1) as u32)
+        } else {
+            self.fixed_size
+        }
     }
 
     /// Copy `pixels` (BGRA8 / little-endian ARGB8888, row stride `src_pitch`)
@@ -584,12 +621,14 @@ impl WaylandShmSurface {
             }
         }
 
-        let win = unsafe { &mut *self.egl_window };
-        let surface = win.surface;
+        let (surface, dx, dy) = if let Some(egl_window) = self.egl_window {
+            let win = unsafe { &*egl_window };
+            (win.surface, win.dx, win.dy)
+        } else {
+            (self.surface, 0, 0)
+        };
         let surf_ver = unsafe { (self.api.proxy_get_version)(surface) }.max(1);
         let buffer = sc.buffers[sc.slot];
-        let dx = win.dx;
-        let dy = win.dy;
 
         unsafe {
             let mut attach_args = [
@@ -661,10 +700,13 @@ impl WaylandShmSurface {
             (self.api.display_flush)(self.display);
         }
 
-        win.attached_width = sc.width as c_int;
-        win.attached_height = sc.height as c_int;
-        win.dx = 0;
-        win.dy = 0;
+        if let Some(egl_window) = self.egl_window {
+            let win = unsafe { &mut *egl_window };
+            win.attached_width = sc.width as c_int;
+            win.attached_height = sc.height as c_int;
+            win.dx = 0;
+            win.dy = 0;
+        }
         sc.slot ^= 1;
         true
     }

@@ -178,7 +178,8 @@ pub unsafe extern "C" fn eglCreatePixmapSurface(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn eglBindAPI(_api: EGLenum) -> EGLBoolean {
+pub unsafe extern "C" fn eglBindAPI(api: EGLenum) -> EGLBoolean {
+    egl::set_current_api(api);
     EGL_TRUE
 }
 
@@ -458,6 +459,39 @@ pub fn get_gl_proc_address(name: &str) -> __eglMustCastToProperFunctionPointerTy
         "glUniform4i" => glUniform4i as *const (),
         "glUniformMatrix4fv" => glUniformMatrix4fv as *const (),
         "glVertexAttribPointer" => glVertexAttribPointer as *const (),
+        "glGenVertexArrays" => glGenVertexArrays as *const (),
+        "glDeleteVertexArrays" => glDeleteVertexArrays as *const (),
+        "glBindVertexArray" => glBindVertexArray as *const (),
+        "glIsVertexArray" => glIsVertexArray as *const (),
+        "glBindAttribLocation" => glBindAttribLocation as *const (),
+        "glBlendEquation" => glBlendEquation as *const (),
+        "glBlendEquationSeparate" => glBlendEquationSeparate as *const (),
+        "glPolygonMode" => glPolygonMode as *const (),
+        "glDrawBuffer" => glDrawBuffer as *const (),
+        "glReadBuffer" => glReadBuffer as *const (),
+        "glDrawElementsBaseVertex" => glDrawElementsBaseVertex as *const (),
+        "glGetStringi" => glGetStringi as *const (),
+        "glIsBuffer" => glIsBuffer as *const (),
+        "glIsTexture" => glIsTexture as *const (),
+        "glIsProgram" => glIsProgram as *const (),
+        "glIsShader" => glIsShader as *const (),
+        "glUniform1fv" => glUniform1fv as *const (),
+        "glUniform2fv" => glUniform2fv as *const (),
+        "glUniform3fv" => glUniform3fv as *const (),
+        "glUniform4fv" => glUniform4fv as *const (),
+        "glUniformMatrix3fv" => glUniformMatrix3fv as *const (),
+        "glGetActiveUniform" => glGetActiveUniform as *const (),
+        "glGetActiveAttrib" => glGetActiveAttrib as *const (),
+        "glVertex2fv" => glVertex2fv as *const (),
+        "glVertex3fv" => glVertex3fv as *const (),
+        "glVertex2i" => glVertex2i as *const (),
+        "glVertex3i" => glVertex3i as *const (),
+        "glNormal3fv" => glNormal3fv as *const (),
+        "glRectf" => glRectf as *const (),
+        "glGenSamplers" => glGenSamplers as *const (),
+        "glDeleteSamplers" => glDeleteSamplers as *const (),
+        "glBindSampler" => glBindSampler as *const (),
+        "glSamplerParameteri" => glSamplerParameteri as *const (),
         "eglGetDisplay" => eglGetDisplay as *const (),
         "eglInitialize" => eglInitialize as *const (),
         "eglTerminate" => eglTerminate as *const (),
@@ -495,8 +529,11 @@ mod tests {
     use super::*;
     use core::ptr;
 
+    static TEST_LOCK: volt_gpu::gles::sync::Mutex<()> = volt_gpu::gles::sync::Mutex::new(());
+
     #[test]
     fn egl_pbuffer_clear_and_swap() {
+        let _guard = TEST_LOCK.lock();
         unsafe {
             let dpy = eglGetDisplay(ptr::null_mut());
             assert!(!dpy.is_null());
@@ -530,6 +567,157 @@ mod tests {
             eglDestroyContext(dpy, ctx);
             eglDestroySurface(dpy, surf);
             eglTerminate(dpy);
+        }
+    }
+
+    #[test]
+    fn desktop_gl_vao_shader_program_draw() {
+        let _guard = TEST_LOCK.lock();
+        unsafe {
+            assert_eq!(eglBindAPI(EGL_OPENGL_API), EGL_TRUE);
+            let dpy = eglGetDisplay(core::ptr::null_mut());
+            assert!(!dpy.is_null());
+            let mut major = 0;
+            let mut minor = 0;
+            assert_eq!(eglInitialize(dpy, &mut major, &mut minor), EGL_TRUE);
+
+            let cfg_attribs: [EGLint; 3] = [0x3033, 0x0001, EGL_NONE];
+            let mut config: EGLConfig = core::ptr::null_mut();
+            let mut num_configs = 0;
+            assert_eq!(
+                eglChooseConfig(dpy, cfg_attribs.as_ptr(), &mut config, 1, &mut num_configs),
+                EGL_TRUE
+            );
+            assert!(num_configs >= 1);
+
+            let pb_attribs: [EGLint; 5] = [0x3057, 16, 0x3056, 16, EGL_NONE];
+            let surface = eglCreatePbufferSurface(dpy, config, pb_attribs.as_ptr());
+            assert!(!surface.is_null());
+
+            let ctx_attribs: [EGLint; 3] = [0x3098, 3, EGL_NONE];
+            let ctx = eglCreateContext(dpy, config, core::ptr::null_mut(), ctx_attribs.as_ptr());
+            assert!(!ctx.is_null());
+            assert_eq!(eglMakeCurrent(dpy, surface, surface, ctx), EGL_TRUE);
+
+            let ver_ptr = glGetString(GL_VERSION) as *const core::ffi::c_char;
+            assert!(!ver_ptr.is_null());
+            let ver = core::ffi::CStr::from_ptr(ver_ptr).to_str().unwrap();
+            assert!(ver.starts_with("3.0"), "unexpected GL_VERSION: {ver}");
+
+            let vs_src = c"
+                #version 130
+                layout(location = 0) in vec3 aPos;
+                layout(location = 1) in vec4 aColor;
+                uniform mat4 uMvp;
+                out vec4 vColor;
+                void main() {
+                    vColor = aColor;
+                    gl_Position = uMvp * vec4(aPos, 1.0);
+                }
+            ";
+            let fs_src = c"
+                #version 130
+                in vec4 vColor;
+                out vec4 FragColor;
+                void main() {
+                    FragColor = vColor;
+                }
+            ";
+
+            let vs = glCreateShader(GL_VERTEX_SHADER);
+            let vs_ptr = vs_src.as_ptr();
+            glShaderSource(vs, 1, &vs_ptr, core::ptr::null());
+            glCompileShader(vs);
+
+            let fs = glCreateShader(GL_FRAGMENT_SHADER);
+            let fs_ptr = fs_src.as_ptr();
+            glShaderSource(fs, 1, &fs_ptr, core::ptr::null());
+            glCompileShader(fs);
+
+            let prog = glCreateProgram();
+            glAttachShader(prog, vs);
+            glAttachShader(prog, fs);
+            glLinkProgram(prog);
+            glUseProgram(prog);
+
+            let mut vao = 0;
+            glGenVertexArrays(1, &mut vao);
+            assert_ne!(vao, 0);
+            glBindVertexArray(vao);
+
+            #[rustfmt::skip]
+            let verts: [f32; 21] = [
+                -1.0, -1.0, 0.0,  1.0, 0.0, 0.0, 1.0,
+                 3.0, -1.0, 0.0,  1.0, 0.0, 0.0, 1.0,
+                -1.0,  3.0, 0.0,  1.0, 0.0, 0.0, 1.0,
+            ];
+            let mut vbo = 0;
+            glGenBuffers(1, &mut vbo);
+            glBindBuffer(GL_ARRAY_BUFFER, vbo);
+            glBufferData(
+                GL_ARRAY_BUFFER,
+                core::mem::size_of_val(&verts) as isize,
+                verts.as_ptr() as *const core::ffi::c_void,
+                GL_STATIC_DRAW,
+            );
+            let stride = (7 * core::mem::size_of::<f32>()) as GLsizei;
+            glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, stride, core::ptr::null());
+            glEnableVertexAttribArray(0);
+            glVertexAttribPointer(
+                1,
+                4,
+                GL_FLOAT,
+                GL_FALSE,
+                stride,
+                (3 * core::mem::size_of::<f32>()) as *const core::ffi::c_void,
+            );
+            glEnableVertexAttribArray(1);
+
+            let mvp_loc = glGetUniformLocation(prog, c"uMvp".as_ptr());
+            #[rustfmt::skip]
+            let identity: [f32; 16] = [
+                1.0, 0.0, 0.0, 0.0,
+                0.0, 1.0, 0.0, 0.0,
+                0.0, 0.0, 1.0, 0.0,
+                0.0, 0.0, 0.0, 1.0,
+            ];
+            glUniformMatrix4fv(mvp_loc, 1, GL_FALSE, identity.as_ptr());
+
+            glViewport(0, 0, 16, 16);
+            glClearColor(0.0, 0.0, 0.0, 1.0);
+            glClear(GL_COLOR_BUFFER_BIT);
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+
+            let mut pixel = [0u8; 4];
+            glReadPixels(
+                8,
+                8,
+                1,
+                1,
+                GL_RGBA,
+                GL_UNSIGNED_BYTE,
+                pixel.as_mut_ptr() as *mut core::ffi::c_void,
+            );
+            assert!(
+                pixel[0] > 200 && pixel[3] > 200,
+                "expected drawn triangle pixel at (8,8), got {pixel:?}"
+            );
+
+            glDeleteBuffers(1, &vbo);
+            glDeleteVertexArrays(1, &vao);
+            glDeleteProgram(prog);
+            glDeleteShader(vs);
+            glDeleteShader(fs);
+            eglMakeCurrent(
+                dpy,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+            );
+            eglDestroyContext(dpy, ctx);
+            eglDestroySurface(dpy, surface);
+            eglTerminate(dpy);
+            eglBindAPI(EGL_OPENGL_ES_API);
         }
     }
 }

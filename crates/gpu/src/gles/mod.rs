@@ -237,15 +237,6 @@ pub unsafe extern "C" fn glLoadMatrixf(m: *const GLfloat) {
 
 // ============================================================================
 
-#[inline]
-fn set_gl_error(err: GLenum) {
-    with_context(|ctx| {
-        if ctx.error == GL_NO_ERROR {
-            ctx.error = err;
-        }
-    });
-}
-
 // Client State and Vertex Arrays
 // ============================================================================
 
@@ -338,6 +329,10 @@ pub unsafe extern "C" fn glDrawArrays(mode: GLenum, first: GLint, count: GLsizei
     }
 
     with_context(|ctx| {
+        if ctx.current_program != 0 {
+            ctx.draw_programmable(mode, first.max(0) as usize, count as usize, None);
+            return;
+        }
         if !ctx.vertex_array_enabled || ctx.array_base(ctx.vertex_pointer).is_none() {
             return;
         }
@@ -351,26 +346,42 @@ pub unsafe extern "C" fn glDrawArrays(mode: GLenum, first: GLint, count: GLsizei
     });
 }
 
-pub unsafe extern "C" fn glDrawElements(
+pub unsafe extern "C" fn glDrawElementsBaseVertex(
     mode: GLenum,
     count: GLsizei,
     type_: GLenum,
     indices: *const c_void,
+    basevertex: GLint,
 ) {
     if count <= 0 {
         return;
     }
 
     with_context(|ctx| {
+        let Some(idx_base) = ctx.element_base(indices) else {
+            return;
+        };
+        let num_indices = count as usize;
+
+        if ctx.current_program != 0 {
+            let mut raw_indices = Vec::with_capacity(num_indices);
+            for i in 0..num_indices {
+                let idx = match type_ {
+                    GL_UNSIGNED_BYTE => *idx_base.add(i) as i64,
+                    GL_UNSIGNED_SHORT => *(idx_base.add(i * 2) as *const u16) as i64,
+                    GL_UNSIGNED_INT => *(idx_base.add(i * 4) as *const u32) as i64,
+                    _ => *(idx_base.add(i * 2) as *const u16) as i64,
+                };
+                raw_indices.push((idx + basevertex as i64).max(0) as u32);
+            }
+            ctx.draw_programmable(mode, 0, num_indices, Some(&raw_indices));
+            return;
+        }
+
         if !ctx.vertex_array_enabled || ctx.array_base(ctx.vertex_pointer).is_none() {
             return;
         }
 
-        let Some(idx_base) = ctx.element_base(indices) else {
-            return;
-        };
-
-        let num_indices = count as usize;
         let mut idx_vec = Vec::with_capacity(num_indices);
         // Compact gather: transform each referenced vertex exactly once and
         // remap indices, instead of reading the whole 0..=max_index span
@@ -378,12 +389,13 @@ pub unsafe extern "C" fn glDrawElements(
         let mut remap: Vec<u32> = Vec::new();
         let mut vertices: Vec<VertexData> = Vec::new();
         for i in 0..num_indices {
-            let idx = match type_ {
-                GL_UNSIGNED_BYTE => *idx_base.add(i) as u32,
-                GL_UNSIGNED_SHORT => *(idx_base.add(i * 2) as *const u16) as u32,
-                GL_UNSIGNED_INT => *(idx_base.add(i * 4) as *const u32),
-                _ => *(idx_base.add(i * 2) as *const u16) as u32,
+            let raw_idx = match type_ {
+                GL_UNSIGNED_BYTE => *idx_base.add(i) as i64,
+                GL_UNSIGNED_SHORT => *(idx_base.add(i * 2) as *const u16) as i64,
+                GL_UNSIGNED_INT => *(idx_base.add(i * 4) as *const u32) as i64,
+                _ => *(idx_base.add(i * 2) as *const u16) as i64,
             };
+            let idx = (raw_idx + basevertex as i64).max(0) as u32;
             let slot = {
                 let needed = idx as usize + 1;
                 if remap.len() < needed {
@@ -401,6 +413,15 @@ pub unsafe extern "C" fn glDrawElements(
 
         ctx.draw_vertex_data(mode, &vertices, Some(&idx_vec));
     });
+}
+
+pub unsafe extern "C" fn glDrawElements(
+    mode: GLenum,
+    count: GLsizei,
+    type_: GLenum,
+    indices: *const c_void,
+) {
+    glDrawElementsBaseVertex(mode, count, type_, indices, 0);
 }
 
 // ============================================================================
@@ -1433,6 +1454,63 @@ pub unsafe extern "C" fn glGetIntegerv(pname: GLenum, params: *mut GLint) {
         GL_GREEN_BITS => *params = 8,
         GL_BLUE_BITS => *params = 8,
         GL_ALPHA_BITS => *params = 8,
+        GL_MAJOR_VERSION => {
+            *params = if ctx.is_desktop_gl {
+                3
+            } else {
+                ctx.client_version
+            }
+        }
+        GL_MINOR_VERSION => *params = 0,
+        GL_NUM_EXTENSIONS => *params = 3,
+        GL_CURRENT_PROGRAM => *params = ctx.current_program as GLint,
+        GL_VERTEX_ARRAY_BINDING => *params = ctx.vao_binding as GLint,
+        GL_ARRAY_BUFFER_BINDING => *params = ctx.array_buffer_binding as GLint,
+        GL_ELEMENT_ARRAY_BUFFER_BINDING => {
+            let ebo = if ctx.vao_binding != 0 {
+                let v_ebo = ctx.active_vao().element_array_buffer;
+                if v_ebo != 0 {
+                    v_ebo
+                } else {
+                    ctx.element_array_buffer_binding
+                }
+            } else {
+                ctx.element_array_buffer_binding
+            };
+            *params = ebo as GLint;
+        }
+        GL_ACTIVE_TEXTURE => {
+            *params = (GL_TEXTURE0 + ctx.texture_manager.active_unit as u32) as GLint
+        }
+        GL_TEXTURE_BINDING_2D => {
+            let unit = ctx.texture_manager.active_unit;
+            *params = if unit < 8 {
+                ctx.texture_manager.bound_textures[unit] as GLint
+            } else {
+                0
+            };
+        }
+        GL_MAX_VERTEX_ATTRIBS => *params = 16,
+        GL_MAX_TEXTURE_IMAGE_UNITS => *params = 8,
+        GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS => *params = 8,
+        GL_BLEND_EQUATION_RGB => *params = ctx.blend_equation_rgb as GLint,
+        GL_BLEND_EQUATION_ALPHA => *params = ctx.blend_equation_alpha as GLint,
+        GL_BLEND_SRC_RGB | GL_BLEND_SRC => *params = ctx.src_factor as GLint,
+        GL_BLEND_DST_RGB | GL_BLEND_DST => *params = ctx.dst_factor as GLint,
+        GL_BLEND_SRC_ALPHA => *params = ctx.src_factor_alpha as GLint,
+        GL_BLEND_DST_ALPHA => *params = ctx.dst_factor_alpha as GLint,
+        GL_POLYGON_MODE => {
+            *params.add(0) = ctx.polygon_mode[0] as GLint;
+            *params.add(1) = ctx.polygon_mode[1] as GLint;
+        }
+        GL_SAMPLER_BINDING => {
+            let unit = ctx.texture_manager.active_unit;
+            *params = if unit < 8 {
+                ctx.bound_samplers[unit] as GLint
+            } else {
+                0
+            };
+        }
         _ => *params = 0,
     });
 }
@@ -1470,10 +1548,43 @@ pub unsafe extern "C" fn glGetBooleanv(pname: GLenum, params: *mut GLboolean) {
 }
 
 pub unsafe extern "C" fn glGetString(name: GLenum) -> *const GLubyte {
+    let (is_desktop, client_ver, is_amdgpu) =
+        if let Some(ctx_arc) = crate::gles::gl_context::get_current_gl_context() {
+            let ctx = ctx_arc.lock();
+            (
+                ctx.is_desktop_gl,
+                ctx.client_version,
+                !matches!(ctx.hal_device.hw, crate::hal::HwBackend::Software),
+            )
+        } else {
+            (false, 1, false)
+        };
+
     match name {
-        GL_VENDOR => c"Vantage".as_ptr().cast(),
-        GL_RENDERER => c"Vantage Software (pliron)".as_ptr().cast(),
-        GL_VERSION => c"OpenGL ES-CM 1.1".as_ptr().cast(),
+        GL_VENDOR => c"Volt".as_ptr().cast(),
+        GL_RENDERER => {
+            if is_amdgpu {
+                c"Volt AMDGPU (GFX10.3)".as_ptr().cast()
+            } else {
+                c"Volt Software".as_ptr().cast()
+            }
+        }
+        GL_VERSION => {
+            if is_desktop {
+                c"3.0 Volt".as_ptr().cast()
+            } else if client_ver >= 2 {
+                c"OpenGL ES 2.0 Volt".as_ptr().cast()
+            } else {
+                c"OpenGL ES-CM 1.1 Volt".as_ptr().cast()
+            }
+        }
+        GL_SHADING_LANGUAGE_VERSION => {
+            if is_desktop {
+                c"1.30 Volt".as_ptr().cast()
+            } else {
+                c"OpenGL ES GLSL ES 1.00".as_ptr().cast()
+            }
+        }
         GL_EXTENSIONS => {
             c"GL_OES_texture_npot GL_OES_packed_depth_stencil GL_EXT_texture_format_BGRA8888"
                 .as_ptr()
@@ -1481,6 +1592,18 @@ pub unsafe extern "C" fn glGetString(name: GLenum) -> *const GLubyte {
         }
         _ => c"".as_ptr().cast(),
     }
+}
+
+pub unsafe extern "C" fn glGetStringi(name: GLenum, index: GLuint) -> *const GLubyte {
+    if name == GL_EXTENSIONS {
+        return match index {
+            0 => c"GL_OES_texture_npot".as_ptr().cast(),
+            1 => c"GL_OES_packed_depth_stencil".as_ptr().cast(),
+            2 => c"GL_EXT_texture_format_BGRA8888".as_ptr().cast(),
+            _ => core::ptr::null(),
+        };
+    }
+    core::ptr::null()
 }
 
 pub unsafe extern "C" fn glGetError() -> GLenum {
@@ -1503,138 +1626,425 @@ pub unsafe extern "C" fn glPopClientAttrib() {}
 // GLES2 Shaders & Buffers & Programs
 // ============================================================================
 
-/// MISSING: GLES2 program pipeline — needs GLSL ES 1.00 -> pliron frontend (planned: pliron-based codegen, see prism vulcan-glsl).
-pub unsafe extern "C" fn glCreateShader(_shader_type: GLenum) -> GLuint {
-    set_gl_error(GL_INVALID_OPERATION);
-    0
+pub unsafe extern "C" fn glCreateShader(shader_type: GLenum) -> GLuint {
+    with_context(|ctx| {
+        let id = ctx.next_shader_id;
+        ctx.next_shader_id = ctx.next_shader_id.saturating_add(1);
+        ctx.shaders.insert(
+            id,
+            crate::gles::shader::ShaderObject {
+                id,
+                shader_type,
+                source: alloc::string::String::new(),
+                compiled: false,
+                info_log: alloc::string::String::new(),
+            },
+        );
+        id
+    })
 }
 
-/// MISSING: GLES2 program pipeline — needs GLSL ES 1.00 -> pliron frontend.
 pub unsafe extern "C" fn glShaderSource(
-    _shader: GLuint,
-    _count: GLsizei,
-    _string: *const *const GLchar,
-    _length: *const GLint,
+    shader: GLuint,
+    count: GLsizei,
+    string: *const *const GLchar,
+    length: *const GLint,
 ) {
-    set_gl_error(GL_INVALID_OPERATION);
-}
-
-/// MISSING: GLES2 program pipeline — needs GLSL ES 1.00 -> pliron frontend.
-pub unsafe extern "C" fn glCompileShader(_shader: GLuint) {
-    set_gl_error(GL_INVALID_OPERATION);
-}
-
-pub unsafe extern "C" fn glGetShaderiv(_shader: GLuint, pname: GLenum, params: *mut GLint) {
-    if !params.is_null() {
-        if pname == GL_COMPILE_STATUS {
-            *params = GL_TRUE as GLint;
-        } else {
-            *params = 0;
-        }
+    if count <= 0 || string.is_null() {
+        return;
     }
+    with_context(|ctx| {
+        let Some(sh) = ctx.shaders.get_mut(&shader) else {
+            ctx.error = GL_INVALID_OPERATION;
+            return;
+        };
+        sh.source.clear();
+        for i in 0..count as usize {
+            let s_ptr = *string.add(i);
+            if s_ptr.is_null() {
+                continue;
+            }
+            let bytes = if !length.is_null() && *length.add(i) >= 0 {
+                core::slice::from_raw_parts(s_ptr as *const u8, *length.add(i) as usize)
+            } else {
+                core::ffi::CStr::from_ptr(s_ptr).to_bytes()
+            };
+            sh.source
+                .push_str(&alloc::string::String::from_utf8_lossy(bytes));
+        }
+    });
+}
+
+pub unsafe extern "C" fn glCompileShader(shader: GLuint) {
+    with_context(|ctx| {
+        if let Some(sh) = ctx.shaders.get_mut(&shader) {
+            sh.compiled = true;
+            sh.info_log.clear();
+        } else {
+            ctx.error = GL_INVALID_OPERATION;
+        }
+    });
+}
+
+pub unsafe extern "C" fn glGetShaderiv(shader: GLuint, pname: GLenum, params: *mut GLint) {
+    if params.is_null() {
+        return;
+    }
+    with_context(|ctx| {
+        let Some(sh) = ctx.shaders.get(&shader) else {
+            *params = 0;
+            return;
+        };
+        *params = match pname {
+            GL_SHADER_TYPE => sh.shader_type as GLint,
+            GL_COMPILE_STATUS => {
+                if sh.compiled {
+                    GL_TRUE as GLint
+                } else {
+                    GL_FALSE as GLint
+                }
+            }
+            GL_DELETE_STATUS => GL_FALSE as GLint,
+            GL_INFO_LOG_LENGTH => sh.info_log.len() as GLint,
+            GL_SHADER_SOURCE_LENGTH => (sh.source.len() + 1) as GLint,
+            _ => 0,
+        };
+    });
 }
 
 pub unsafe extern "C" fn glGetShaderInfoLog(
-    _shader: GLuint,
-    _buf_size: GLsizei,
+    shader: GLuint,
+    buf_size: GLsizei,
     length: *mut GLsizei,
     info_log: *mut GLchar,
 ) {
-    if !length.is_null() {
-        *length = 0;
-    }
-    if !info_log.is_null() {
-        *info_log = 0;
-    }
-}
-
-pub unsafe extern "C" fn glDeleteShader(_shader: GLuint) {}
-
-/// MISSING: GLES2 program pipeline — needs GLSL ES 1.00 -> pliron frontend.
-pub unsafe extern "C" fn glCreateProgram() -> GLuint {
-    set_gl_error(GL_INVALID_OPERATION);
-    0
-}
-
-/// MISSING: GLES2 program pipeline — needs GLSL ES 1.00 -> pliron frontend.
-pub unsafe extern "C" fn glAttachShader(_program: GLuint, _shader: GLuint) {
-    set_gl_error(GL_INVALID_OPERATION);
-}
-
-pub unsafe extern "C" fn glDetachShader(_program: GLuint, _shader: GLuint) {}
-
-/// MISSING: GLES2 program pipeline — needs GLSL ES 1.00 -> pliron frontend.
-pub unsafe extern "C" fn glLinkProgram(_program: GLuint) {
-    set_gl_error(GL_INVALID_OPERATION);
-}
-
-pub unsafe extern "C" fn glGetProgramiv(_program: GLuint, pname: GLenum, params: *mut GLint) {
-    if !params.is_null() {
-        if pname == GL_LINK_STATUS {
-            *params = GL_TRUE as GLint;
+    with_context(|ctx| {
+        let log_bytes = ctx
+            .shaders
+            .get(&shader)
+            .map(|s| s.info_log.as_bytes())
+            .unwrap_or(&[]);
+        let max_copy = if buf_size > 0 {
+            (buf_size as usize - 1).min(log_bytes.len())
         } else {
-            *params = 0;
+            0
+        };
+        if !info_log.is_null() && buf_size > 0 {
+            if max_copy > 0 {
+                core::ptr::copy_nonoverlapping(log_bytes.as_ptr(), info_log as *mut u8, max_copy);
+            }
+            *info_log.add(max_copy) = 0;
         }
+        if !length.is_null() {
+            *length = max_copy as GLsizei;
+        }
+    });
+}
+
+pub unsafe extern "C" fn glDeleteShader(shader: GLuint) {
+    with_context(|ctx| {
+        ctx.shaders.remove(&shader);
+    });
+}
+
+pub unsafe extern "C" fn glCreateProgram() -> GLuint {
+    with_context(|ctx| {
+        let id = ctx.next_program_id;
+        ctx.next_program_id = ctx.next_program_id.saturating_add(1);
+        ctx.programs
+            .insert(id, crate::gles::shader::ProgramObject::new(id));
+        id
+    })
+}
+
+pub unsafe extern "C" fn glAttachShader(program: GLuint, shader: GLuint) {
+    with_context(|ctx| {
+        if let Some(prog) = ctx.programs.get_mut(&program) {
+            if !prog.attached_shaders.contains(&shader) {
+                prog.attached_shaders.push(shader);
+            }
+        } else {
+            ctx.error = GL_INVALID_OPERATION;
+        }
+    });
+}
+
+pub unsafe extern "C" fn glDetachShader(program: GLuint, shader: GLuint) {
+    with_context(|ctx| {
+        if let Some(prog) = ctx.programs.get_mut(&program) {
+            prog.attached_shaders.retain(|&s| s != shader);
+        }
+    });
+}
+
+pub unsafe extern "C" fn glBindAttribLocation(program: GLuint, index: GLuint, name: *const GLchar) {
+    if name.is_null() {
+        return;
     }
+    let name_str = core::ffi::CStr::from_ptr(name)
+        .to_string_lossy()
+        .into_owned();
+    with_context(|ctx| {
+        if let Some(prog) = ctx.programs.get_mut(&program) {
+            prog.explicit_attribs.insert(name_str, index);
+        }
+    });
+}
+
+pub unsafe extern "C" fn glLinkProgram(program: GLuint) {
+    with_context(|ctx| {
+        if let Some(mut prog) = ctx.programs.remove(&program) {
+            prog.link(&ctx.shaders);
+            ctx.programs.insert(program, prog);
+        } else {
+            ctx.error = GL_INVALID_OPERATION;
+        }
+    });
+}
+
+pub unsafe extern "C" fn glGetProgramiv(program: GLuint, pname: GLenum, params: *mut GLint) {
+    if params.is_null() {
+        return;
+    }
+    with_context(|ctx| {
+        let Some(prog) = ctx.programs.get(&program) else {
+            *params = 0;
+            return;
+        };
+        *params = match pname {
+            GL_LINK_STATUS | GL_VALIDATE_STATUS => {
+                if prog.linked {
+                    GL_TRUE as GLint
+                } else {
+                    GL_FALSE as GLint
+                }
+            }
+            GL_ATTACHED_SHADERS => prog.attached_shaders.len() as GLint,
+            GL_ACTIVE_UNIFORMS => prog.uniform_names.len() as GLint,
+            GL_ACTIVE_ATTRIBUTES => prog.attrib_names.len() as GLint,
+            GL_INFO_LOG_LENGTH => prog.info_log.len() as GLint,
+            GL_DELETE_STATUS => GL_FALSE as GLint,
+            _ => 0,
+        };
+    });
 }
 
 pub unsafe extern "C" fn glGetProgramInfoLog(
-    _program: GLuint,
-    _buf_size: GLsizei,
+    program: GLuint,
+    buf_size: GLsizei,
     length: *mut GLsizei,
     info_log: *mut GLchar,
 ) {
-    if !length.is_null() {
-        *length = 0;
+    with_context(|ctx| {
+        let log_bytes = ctx
+            .programs
+            .get(&program)
+            .map(|p| p.info_log.as_bytes())
+            .unwrap_or(&[]);
+        let max_copy = if buf_size > 0 {
+            (buf_size as usize - 1).min(log_bytes.len())
+        } else {
+            0
+        };
+        if !info_log.is_null() && buf_size > 0 {
+            if max_copy > 0 {
+                core::ptr::copy_nonoverlapping(log_bytes.as_ptr(), info_log as *mut u8, max_copy);
+            }
+            *info_log.add(max_copy) = 0;
+        }
+        if !length.is_null() {
+            *length = max_copy as GLsizei;
+        }
+    });
+}
+
+pub unsafe extern "C" fn glUseProgram(program: GLuint) {
+    with_context(|ctx| {
+        if program == 0 || ctx.programs.contains_key(&program) {
+            ctx.current_program = program;
+        } else {
+            ctx.error = GL_INVALID_VALUE;
+        }
+    });
+}
+
+pub unsafe extern "C" fn glDeleteProgram(program: GLuint) {
+    with_context(|ctx| {
+        ctx.programs.remove(&program);
+        if ctx.current_program == program {
+            ctx.current_program = 0;
+        }
+    });
+}
+
+pub unsafe extern "C" fn glGetUniformLocation(program: GLuint, name: *const GLchar) -> GLint {
+    if name.is_null() {
+        return -1;
     }
-    if !info_log.is_null() {
-        *info_log = 0;
+    let name_str = core::ffi::CStr::from_ptr(name).to_string_lossy();
+    let trimmed = name_str.split('[').next().unwrap_or(name_str.as_ref());
+    with_context(|ctx| {
+        ctx.programs
+            .get(&program)
+            .and_then(|p| p.uniform_names.get(trimmed).copied())
+            .unwrap_or(-1)
+    })
+}
+
+pub unsafe extern "C" fn glGetAttribLocation(program: GLuint, name: *const GLchar) -> GLint {
+    if name.is_null() {
+        return -1;
     }
+    let name_str = core::ffi::CStr::from_ptr(name).to_string_lossy();
+    with_context(|ctx| {
+        ctx.programs
+            .get(&program)
+            .and_then(|p| p.attrib_names.get(name_str.as_ref()).copied())
+            .unwrap_or(-1)
+    })
 }
 
-/// MISSING: GLES2 program pipeline — needs GLSL ES 1.00 -> pliron frontend.
-pub unsafe extern "C" fn glUseProgram(_program: GLuint) {
-    set_gl_error(GL_INVALID_OPERATION);
+pub unsafe extern "C" fn glUniform1f(location: GLint, v0: GLfloat) {
+    glUniform1fv(location, 1, &v0);
 }
-
-pub unsafe extern "C" fn glDeleteProgram(_program: GLuint) {}
-
-pub unsafe extern "C" fn glGetUniformLocation(_program: GLuint, _name: *const GLchar) -> GLint {
-    -1
+pub unsafe extern "C" fn glUniform2f(location: GLint, v0: GLfloat, v1: GLfloat) {
+    let v = [v0, v1];
+    glUniform2fv(location, 1, v.as_ptr());
 }
-
-pub unsafe extern "C" fn glGetAttribLocation(_program: GLuint, _name: *const GLchar) -> GLint {
-    -1
+pub unsafe extern "C" fn glUniform3f(location: GLint, v0: GLfloat, v1: GLfloat, v2: GLfloat) {
+    let v = [v0, v1, v2];
+    glUniform3fv(location, 1, v.as_ptr());
 }
-
-pub unsafe extern "C" fn glUniform1f(_location: GLint, _v0: GLfloat) {}
-pub unsafe extern "C" fn glUniform2f(_location: GLint, _v0: GLfloat, _v1: GLfloat) {}
-pub unsafe extern "C" fn glUniform3f(_location: GLint, _v0: GLfloat, _v1: GLfloat, _v2: GLfloat) {}
 pub unsafe extern "C" fn glUniform4f(
-    _location: GLint,
-    _v0: GLfloat,
-    _v1: GLfloat,
-    _v2: GLfloat,
-    _v3: GLfloat,
+    location: GLint,
+    v0: GLfloat,
+    v1: GLfloat,
+    v2: GLfloat,
+    v3: GLfloat,
 ) {
+    let v = [v0, v1, v2, v3];
+    glUniform4fv(location, 1, v.as_ptr());
 }
-pub unsafe extern "C" fn glUniform1i(_location: GLint, _v0: GLint) {}
-pub unsafe extern "C" fn glUniform2i(_location: GLint, _v0: GLint, _v1: GLint) {}
-pub unsafe extern "C" fn glUniform3i(_location: GLint, _v0: GLint, _v1: GLint, _v2: GLint) {}
-pub unsafe extern "C" fn glUniform4i(
-    _location: GLint,
-    _v0: GLint,
-    _v1: GLint,
-    _v2: GLint,
-    _v3: GLint,
+
+unsafe fn set_uniform_f32_slice(
+    location: GLint,
+    count: GLsizei,
+    comps: usize,
+    value: *const GLfloat,
 ) {
+    if location < 0 || count <= 0 || value.is_null() {
+        return;
+    }
+    let vals = core::slice::from_raw_parts(value, count as usize * comps).to_vec();
+    with_context(|ctx| {
+        if let Some(prog) = ctx.programs.get_mut(&ctx.current_program) {
+            prog.uniforms_f32.insert(location, vals);
+        }
+    });
 }
+
+pub unsafe extern "C" fn glUniform1fv(location: GLint, count: GLsizei, value: *const GLfloat) {
+    set_uniform_f32_slice(location, count, 1, value);
+}
+pub unsafe extern "C" fn glUniform2fv(location: GLint, count: GLsizei, value: *const GLfloat) {
+    set_uniform_f32_slice(location, count, 2, value);
+}
+pub unsafe extern "C" fn glUniform3fv(location: GLint, count: GLsizei, value: *const GLfloat) {
+    set_uniform_f32_slice(location, count, 3, value);
+}
+pub unsafe extern "C" fn glUniform4fv(location: GLint, count: GLsizei, value: *const GLfloat) {
+    set_uniform_f32_slice(location, count, 4, value);
+}
+
+pub unsafe extern "C" fn glUniform1i(location: GLint, v0: GLint) {
+    if location < 0 {
+        return;
+    }
+    with_context(|ctx| {
+        if let Some(prog) = ctx.programs.get_mut(&ctx.current_program) {
+            prog.uniforms_i32.insert(location, vec![v0]);
+        }
+    });
+}
+pub unsafe extern "C" fn glUniform2i(location: GLint, v0: GLint, v1: GLint) {
+    if location < 0 {
+        return;
+    }
+    with_context(|ctx| {
+        if let Some(prog) = ctx.programs.get_mut(&ctx.current_program) {
+            prog.uniforms_i32.insert(location, vec![v0, v1]);
+        }
+    });
+}
+pub unsafe extern "C" fn glUniform3i(location: GLint, v0: GLint, v1: GLint, v2: GLint) {
+    if location < 0 {
+        return;
+    }
+    with_context(|ctx| {
+        if let Some(prog) = ctx.programs.get_mut(&ctx.current_program) {
+            prog.uniforms_i32.insert(location, vec![v0, v1, v2]);
+        }
+    });
+}
+pub unsafe extern "C" fn glUniform4i(location: GLint, v0: GLint, v1: GLint, v2: GLint, v3: GLint) {
+    if location < 0 {
+        return;
+    }
+    with_context(|ctx| {
+        if let Some(prog) = ctx.programs.get_mut(&ctx.current_program) {
+            prog.uniforms_i32.insert(location, vec![v0, v1, v2, v3]);
+        }
+    });
+}
+
+pub unsafe extern "C" fn glUniformMatrix3fv(
+    location: GLint,
+    count: GLsizei,
+    transpose: GLboolean,
+    value: *const GLfloat,
+) {
+    if location < 0 || count <= 0 || value.is_null() {
+        return;
+    }
+    let mut vals = core::slice::from_raw_parts(value, count as usize * 9).to_vec();
+    if transpose != GL_FALSE {
+        for m in vals.as_chunks_mut::<9>().0 {
+            m.swap(1, 3);
+            m.swap(2, 6);
+            m.swap(5, 7);
+        }
+    }
+    with_context(|ctx| {
+        if let Some(prog) = ctx.programs.get_mut(&ctx.current_program) {
+            prog.uniforms_f32.insert(location, vals);
+        }
+    });
+}
+
 pub unsafe extern "C" fn glUniformMatrix4fv(
-    _location: GLint,
-    _count: GLsizei,
-    _transpose: GLboolean,
-    _value: *const GLfloat,
+    location: GLint,
+    count: GLsizei,
+    transpose: GLboolean,
+    value: *const GLfloat,
 ) {
+    if location < 0 || count <= 0 || value.is_null() {
+        return;
+    }
+    let mut vals = core::slice::from_raw_parts(value, count as usize * 16).to_vec();
+    if transpose != GL_FALSE {
+        for m in vals.as_chunks_mut::<16>().0 {
+            for r in 0..4 {
+                for c in (r + 1)..4 {
+                    m.swap(r * 4 + c, c * 4 + r);
+                }
+            }
+        }
+    }
+    with_context(|ctx| {
+        if let Some(prog) = ctx.programs.get_mut(&ctx.current_program) {
+            prog.uniforms_f32.insert(location, vals);
+        }
+    });
 }
 
 pub unsafe extern "C" fn glGenBuffers(n: GLsizei, buffers: *mut GLuint) {
@@ -1655,12 +2065,26 @@ pub unsafe extern "C" fn glGenBuffersARB(n: GLsizei, buffers: *mut GLuint) {
     glGenBuffers(n, buffers);
 }
 
+fn buffer_binding_for_target(ctx: &GlContext, target: GLenum) -> Option<GLuint> {
+    match target {
+        GL_ARRAY_BUFFER => Some(ctx.array_buffer_binding),
+        GL_ELEMENT_ARRAY_BUFFER => Some(ctx.element_array_buffer_binding),
+        _ => None,
+    }
+}
+
 pub unsafe extern "C" fn glBindBuffer(target: GLenum, buffer: GLuint) {
     with_context(|ctx| {
         ctx.ensure_buffer(buffer);
         match target {
-            GL_ELEMENT_ARRAY_BUFFER => ctx.element_array_buffer_binding = buffer,
-            _ => ctx.array_buffer_binding = buffer,
+            GL_ELEMENT_ARRAY_BUFFER => {
+                ctx.element_array_buffer_binding = buffer;
+                if ctx.vao_binding != 0 {
+                    ctx.active_vao_mut().element_array_buffer = buffer;
+                }
+            }
+            GL_ARRAY_BUFFER => ctx.array_buffer_binding = buffer,
+            _ => {}
         }
     });
 }
@@ -1679,10 +2103,8 @@ pub unsafe extern "C" fn glBufferData(
         return;
     }
     with_context(|ctx| {
-        let binding = if target == GL_ELEMENT_ARRAY_BUFFER {
-            ctx.element_array_buffer_binding
-        } else {
-            ctx.array_buffer_binding
+        let Some(binding) = buffer_binding_for_target(ctx, target) else {
+            return;
         };
         if binding == 0 {
             return;
@@ -1716,10 +2138,8 @@ pub unsafe extern "C" fn glBufferSubData(
         return;
     }
     with_context(|ctx| {
-        let binding = if target == GL_ELEMENT_ARRAY_BUFFER {
-            ctx.element_array_buffer_binding
-        } else {
-            ctx.array_buffer_binding
+        let Some(binding) = buffer_binding_for_target(ctx, target) else {
+            return;
         };
         let Some(buf) = ctx.buffers.get_mut(&binding) else {
             return;
@@ -1760,18 +2180,323 @@ pub unsafe extern "C" fn glDeleteBuffersARB(n: GLsizei, buffers: *const GLuint) 
 }
 
 pub unsafe extern "C" fn glVertexAttribPointer(
-    _index: GLuint,
-    _size: GLint,
-    _type_: GLenum,
-    _normalized: GLboolean,
-    _stride: GLsizei,
-    _pointer: *const c_void,
+    index: GLuint,
+    size: GLint,
+    type_: GLenum,
+    normalized: GLboolean,
+    stride: GLsizei,
+    pointer: *const c_void,
 ) {
+    let idx = index as usize;
+    if idx >= 16 {
+        return;
+    }
+    with_context(|ctx| {
+        let vbo = ctx.array_buffer_binding;
+        let vao = ctx.active_vao_mut();
+        vao.attribs[idx].size = size;
+        vao.attribs[idx].type_ = type_;
+        vao.attribs[idx].normalized = normalized != GL_FALSE;
+        vao.attribs[idx].stride = stride;
+        vao.attribs[idx].pointer = pointer as usize;
+        vao.attribs[idx].vbo_binding = vbo;
+    });
 }
 
-pub unsafe extern "C" fn glEnableVertexAttribArray(_index: GLuint) {}
+pub unsafe extern "C" fn glEnableVertexAttribArray(index: GLuint) {
+    let idx = index as usize;
+    if idx >= 16 {
+        return;
+    }
+    with_context(|ctx| {
+        ctx.active_vao_mut().attribs[idx].enabled = true;
+    });
+}
 
-pub unsafe extern "C" fn glDisableVertexAttribArray(_index: GLuint) {}
+pub unsafe extern "C" fn glDisableVertexAttribArray(index: GLuint) {
+    let idx = index as usize;
+    if idx >= 16 {
+        return;
+    }
+    with_context(|ctx| {
+        ctx.active_vao_mut().attribs[idx].enabled = false;
+    });
+}
+
+pub unsafe extern "C" fn glGenVertexArrays(n: GLsizei, arrays: *mut GLuint) {
+    if n <= 0 || arrays.is_null() {
+        return;
+    }
+    with_context(|ctx| {
+        for i in 0..n as usize {
+            let id = ctx.next_vao_id;
+            ctx.next_vao_id = ctx.next_vao_id.saturating_add(1);
+            ctx.vaos
+                .insert(id, crate::gles::gl_context::VertexArrayObject::default());
+            *arrays.add(i) = id;
+        }
+    });
+}
+
+pub unsafe extern "C" fn glDeleteVertexArrays(n: GLsizei, arrays: *const GLuint) {
+    if n <= 0 || arrays.is_null() {
+        return;
+    }
+    with_context(|ctx| {
+        for i in 0..n as usize {
+            let id = *arrays.add(i);
+            if id != 0 {
+                ctx.vaos.remove(&id);
+                if ctx.vao_binding == id {
+                    ctx.vao_binding = 0;
+                }
+            }
+        }
+    });
+}
+
+pub unsafe extern "C" fn glBindVertexArray(array: GLuint) {
+    with_context(|ctx| {
+        if array != 0 && !ctx.vaos.contains_key(&array) {
+            ctx.vaos
+                .insert(array, crate::gles::gl_context::VertexArrayObject::default());
+            ctx.next_vao_id = ctx.next_vao_id.max(array + 1);
+        }
+        ctx.vao_binding = array;
+    });
+}
+
+pub unsafe extern "C" fn glIsVertexArray(array: GLuint) -> GLboolean {
+    if array == 0 {
+        return GL_FALSE;
+    }
+    with_context(|ctx| {
+        if ctx.vaos.contains_key(&array) {
+            GL_TRUE
+        } else {
+            GL_FALSE
+        }
+    })
+}
+
+pub unsafe extern "C" fn glBlendEquation(mode: GLenum) {
+    glBlendEquationSeparate(mode, mode);
+}
+
+pub unsafe extern "C" fn glBlendEquationSeparate(modeRGB: GLenum, modeAlpha: GLenum) {
+    with_context(|ctx| {
+        ctx.blend_equation_rgb = modeRGB;
+        ctx.blend_equation_alpha = modeAlpha;
+    });
+}
+
+pub unsafe extern "C" fn glPolygonMode(face: GLenum, mode: GLenum) {
+    with_context(|ctx| match face {
+        GL_FRONT => ctx.polygon_mode[0] = mode,
+        GL_BACK => ctx.polygon_mode[1] = mode,
+        _ => ctx.polygon_mode = [mode, mode],
+    });
+}
+
+pub unsafe extern "C" fn glDrawBuffer(_mode: GLenum) {}
+pub unsafe extern "C" fn glReadBuffer(_mode: GLenum) {}
+
+pub unsafe extern "C" fn glIsBuffer(buffer: GLuint) -> GLboolean {
+    if buffer == 0 {
+        return GL_FALSE;
+    }
+    with_context(|ctx| {
+        if ctx.buffers.contains_key(&buffer) {
+            GL_TRUE
+        } else {
+            GL_FALSE
+        }
+    })
+}
+
+pub unsafe extern "C" fn glIsTexture(texture: GLuint) -> GLboolean {
+    if texture == 0 {
+        return GL_FALSE;
+    }
+    with_context(|ctx| {
+        if ctx.texture_manager.textures.contains_key(&texture) {
+            GL_TRUE
+        } else {
+            GL_FALSE
+        }
+    })
+}
+
+pub unsafe extern "C" fn glIsProgram(program: GLuint) -> GLboolean {
+    if program == 0 {
+        return GL_FALSE;
+    }
+    with_context(|ctx| {
+        if ctx.programs.contains_key(&program) {
+            GL_TRUE
+        } else {
+            GL_FALSE
+        }
+    })
+}
+
+pub unsafe extern "C" fn glIsShader(shader: GLuint) -> GLboolean {
+    if shader == 0 {
+        return GL_FALSE;
+    }
+    with_context(|ctx| {
+        if ctx.shaders.contains_key(&shader) {
+            GL_TRUE
+        } else {
+            GL_FALSE
+        }
+    })
+}
+
+pub unsafe extern "C" fn glGetActiveUniform(
+    program: GLuint,
+    index: GLuint,
+    buf_size: GLsizei,
+    length: *mut GLsizei,
+    size: *mut GLint,
+    type_: *mut GLenum,
+    name: *mut GLchar,
+) {
+    with_context(|ctx| {
+        let Some(prog) = ctx.programs.get(&program) else {
+            return;
+        };
+        if let Some((uname, _)) = prog.uniform_names.iter().nth(index as usize) {
+            let bytes = uname.as_bytes();
+            let n = if buf_size > 0 {
+                (buf_size as usize - 1).min(bytes.len())
+            } else {
+                0
+            };
+            if !name.is_null() && buf_size > 0 {
+                core::ptr::copy_nonoverlapping(bytes.as_ptr(), name as *mut u8, n);
+                *name.add(n) = 0;
+            }
+            if !length.is_null() {
+                *length = n as GLsizei;
+            }
+            if !size.is_null() {
+                *size = 1;
+            }
+            if !type_.is_null() {
+                *type_ = GL_FLOAT;
+            }
+        }
+    });
+}
+
+pub unsafe extern "C" fn glGetActiveAttrib(
+    program: GLuint,
+    index: GLuint,
+    buf_size: GLsizei,
+    length: *mut GLsizei,
+    size: *mut GLint,
+    type_: *mut GLenum,
+    name: *mut GLchar,
+) {
+    with_context(|ctx| {
+        let Some(prog) = ctx.programs.get(&program) else {
+            return;
+        };
+        if let Some((aname, _)) = prog.attrib_names.iter().nth(index as usize) {
+            let bytes = aname.as_bytes();
+            let n = if buf_size > 0 {
+                (buf_size as usize - 1).min(bytes.len())
+            } else {
+                0
+            };
+            if !name.is_null() && buf_size > 0 {
+                core::ptr::copy_nonoverlapping(bytes.as_ptr(), name as *mut u8, n);
+                *name.add(n) = 0;
+            }
+            if !length.is_null() {
+                *length = n as GLsizei;
+            }
+            if !size.is_null() {
+                *size = 1;
+            }
+            if !type_.is_null() {
+                *type_ = GL_FLOAT;
+            }
+        }
+    });
+}
+
+pub unsafe extern "C" fn glVertex2fv(v: *const GLfloat) {
+    if !v.is_null() {
+        glVertex2f(*v.add(0), *v.add(1));
+    }
+}
+pub unsafe extern "C" fn glVertex3fv(v: *const GLfloat) {
+    if !v.is_null() {
+        glVertex3f(*v.add(0), *v.add(1), *v.add(2));
+    }
+}
+pub unsafe extern "C" fn glVertex2i(x: GLint, y: GLint) {
+    glVertex2f(x as GLfloat, y as GLfloat);
+}
+pub unsafe extern "C" fn glVertex3i(x: GLint, y: GLint, z: GLint) {
+    glVertex3f(x as GLfloat, y as GLfloat, z as GLfloat);
+}
+pub unsafe extern "C" fn glNormal3fv(v: *const GLfloat) {
+    if !v.is_null() {
+        glNormal3f(*v.add(0), *v.add(1), *v.add(2));
+    }
+}
+pub unsafe extern "C" fn glRectf(x1: GLfloat, y1: GLfloat, x2: GLfloat, y2: GLfloat) {
+    glBegin(GL_QUADS);
+    glVertex2f(x1, y1);
+    glVertex2f(x2, y1);
+    glVertex2f(x2, y2);
+    glVertex2f(x1, y2);
+    glEnd();
+}
+
+pub unsafe extern "C" fn glGenSamplers(n: GLsizei, samplers: *mut GLuint) {
+    if n <= 0 || samplers.is_null() {
+        return;
+    }
+    with_context(|ctx| {
+        for i in 0..n as usize {
+            let id = ctx.next_sampler_id;
+            ctx.next_sampler_id = ctx.next_sampler_id.saturating_add(1);
+            ctx.samplers.insert(id, ());
+            *samplers.add(i) = id;
+        }
+    });
+}
+
+pub unsafe extern "C" fn glDeleteSamplers(n: GLsizei, samplers: *const GLuint) {
+    if n <= 0 || samplers.is_null() {
+        return;
+    }
+    with_context(|ctx| {
+        for i in 0..n as usize {
+            let id = *samplers.add(i);
+            ctx.samplers.remove(&id);
+            for slot in &mut ctx.bound_samplers {
+                if *slot == id {
+                    *slot = 0;
+                }
+            }
+        }
+    });
+}
+
+pub unsafe extern "C" fn glBindSampler(unit: GLuint, sampler: GLuint) {
+    with_context(|ctx| {
+        if (unit as usize) < ctx.bound_samplers.len() {
+            ctx.bound_samplers[unit as usize] = sampler;
+        }
+    });
+}
+
+pub unsafe extern "C" fn glSamplerParameteri(_sampler: GLuint, _pname: GLenum, _param: GLint) {}
 
 pub unsafe extern "C" fn glGenFramebuffers(n: GLsizei, framebuffers: *mut GLuint) {
     if n <= 0 || framebuffers.is_null() {
