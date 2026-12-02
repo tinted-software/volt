@@ -3,19 +3,37 @@ name = "volt-emulator"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+description = "Pure-Rust AArch64 system and user-mode dynamic binary translator and emulator"
+default-run = "volt-aarch64"
 
 [dependencies]
-volt-emulator-core.workspace = true
-volt-platform.workspace = true
-volt-host.workspace = true
+volt-compiler = { workspace = true, default-features = false, features = ["aarch64", "x86_64"] }
+volt-gpu = { workspace = true, default-features = false }
+hashbrown.workspace = true
+libm.workspace = true
+spin.workspace = true
 libc = { workspace = true, optional = true }
+libloading = { version = "0.9.1", optional = true }
 parking_lot = { workspace = true, optional = true }
+winnow-args = { workspace = true, optional = true }
+zrip = { workspace = true, optional = true }
 
 [features]
-default = ["std", "system"]
-std = []
+default = ["std", "system", "user", "cli"]
+std = ["volt-compiler/std", "dep:libc", "dep:libloading"]
 system = ["dep:parking_lot"]
 user = ["dep:libc"]
+cli = ["std", "system", "user", "dep:winnow-args", "dep:zrip"]
+
+[[bin]]
+name = "volt-aarch64"
+path = "src/bin/user.rs"
+required-features = ["cli"]
+
+[[bin]]
+name = "volt-boot"
+path = "src/bin/boot.rs"
+required-features = ["cli"]
 
 [lints]
 workspace = true

@@ -18,7 +18,7 @@
 //! translation, so the physical address is known without walking page tables
 //! on a worker thread.
 
-use super::cache::{AheadCompiler, CodeReader, SharedBlocks};
+use super::cache::{AheadCompiler, CodeReader, HostSharedBlocks as SharedBlocks};
 use super::decode::{Instruction, decode};
 use alloc::collections::VecDeque;
 use alloc::sync::{Arc, Weak};

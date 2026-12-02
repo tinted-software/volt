@@ -1,0 +1,27 @@
+[package]
+name = "volt-compiler"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-Rust SSA IR, CPU (AArch64/x86_64) & GPU (AMDGPU GFX10) compiler and JIT"
+
+[dependencies]
+object = { workspace = true, optional = true }
+libc = { workspace = true, optional = true }
+hashbrown = { workspace = true, optional = true }
+pliron = { workspace = true, optional = true }
+pliron-llvm = { workspace = true, optional = true }
+rspirv = { workspace = true, optional = true }
+spirv = { workspace = true, optional = true }
+
+[features]
+default = ["std", "aarch64", "x86_64"]
+std = ["dep:libc"]
+pliron = ["std", "dep:pliron"]
+aarch64 = ["dep:object"]
+x86_64 = ["dep:object"]
+amdgpu = ["pliron", "dep:pliron-llvm", "dep:hashbrown"]
+spirv = ["std", "dep:rspirv", "dep:spirv"]
+
+[lints]
+workspace = true

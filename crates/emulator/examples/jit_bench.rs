@@ -47,14 +47,14 @@ fn main() {
 
 #[allow(dead_code)]
 pub fn dispatch() {
-    use volt_emulator::{Cpu, aarch64::Cache};
+    use volt_emulator::{Cpu, aarch64::cache::HostCache};
     for (label, pc) in [
         ("fast path (in-page)", 0x1000u64),
         ("slow path (page-crossing)", 0x1ff0u64),
     ] {
         for n in [4usize, 63] {
             let code = block(n, 1);
-            let mut cache = Cache::default();
+            let mut cache = HostCache::default();
             let mut cpu = Cpu::default();
             let fetch = |_: &Cpu, at: u64, out: &mut [u8]| {
                 let o = (at - pc) as usize;

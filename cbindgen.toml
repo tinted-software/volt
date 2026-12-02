@@ -41,4 +41,4 @@ typedef void (*__eglMustCastToProperFunctionPointerType)(void);
 
 [parse]
 parse_deps = true
-include = ["volt-gles", "volt_gles", "volt-gl", "volt_gl"]
+include = ["volt-gpu", "volt_gpu", "volt-gl", "volt_gl"]

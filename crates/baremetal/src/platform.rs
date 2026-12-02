@@ -1,11 +1,12 @@
-//! Minimal `volt-platform` implementations for bare-metal `aarch64-unknown-none` (QEMU `virt`).
+//! Minimal platform trait implementations for bare-metal `aarch64-unknown-none` (QEMU `virt`).
 
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::UnsafeCell;
 use core::fmt;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
-use volt_platform::{Clock, Console, ExecImage, ExecMemory, Timer};
+use volt_emulator::{Clock, Console, Timer};
+use volt_compiler::{ExecImage, ExecMemory};
 
 const HEAP_SIZE: usize = 16 * 1024 * 1024;
 const JIT_ARENA_SIZE: usize = 2 * 1024 * 1024;

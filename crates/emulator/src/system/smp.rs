@@ -112,7 +112,7 @@ pub struct SharedDevices<V = (), G = ()> {
     pub virtio_gpu: Option<Arc<Mutex<G>>>,
     pub exclusive: Arc<GlobalExclusiveMonitor>,
     /// Translated blocks shared by every vCPU.
-    pub blocks: Arc<crate::aarch64::cache::SharedBlocks>,
+    pub blocks: Arc<crate::aarch64::cache::HostSharedBlocks>,
     pub controls: Vec<Arc<VcpuControl>>,
     pub uart_line: Arc<AtomicBool>,
     pub virtio_line: Arc<AtomicBool>,
@@ -226,7 +226,7 @@ pub struct SmpConfig<B = Vec<u8>> {
     pub ram_size: usize,
     pub initrd: Option<Vec<u8>>,
     pub disk: Option<B>,
-    pub gpu: Option<Box<dyn volt_platform::Surface>>,
+    pub gpu: Option<Box<dyn volt_gpu::hal::Surface>>,
 }
 
 impl<B> fmt::Debug for SmpConfig<B> {
@@ -316,7 +316,7 @@ pub fn boot_smp<B: crate::devices::BlockBackend + 'static>(
     } else {
         RAM_SIZE
     };
-    let region = match volt_host::MmapRam::allocate(ram_size) {
+    let region = match crate::host::MmapRam::allocate(ram_size) {
         Ok(ram) => Region::mapped(RAM_BASE, Box::new(ram)).map_err(Error::Memory)?,
         Err(_) => Region::ram(RAM_BASE, vec![0; ram_size]).map_err(Error::Memory)?,
     };
@@ -496,8 +496,7 @@ fn vcpu_worker_thread<
     boot_entry: u64,
     device_tree: u64,
 ) -> Cpu {
-    let mut machine =
-        Machine::with_shared_blocks(memory, cpu_id, devices.blocks.clone()).into_inner();
+    let mut machine = Machine::with_shared_blocks(memory, cpu_id, devices.blocks.clone());
 
     if cpu_id == 0 {
         machine.cpu.pc = boot_entry;

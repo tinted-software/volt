@@ -23,11 +23,11 @@ use core::ptr;
 use hashbrown::HashMap;
 use smallvec::smallvec;
 use vk::*;
-use volt_hal::{
+use volt_compiler::spirv::SpirvModule;
+use volt_gpu::hal::{
     BufferId, Cmd, CommandBuffer, Device as HalDevice, Format as HalFormat, ImageId, IndexType,
     Pipeline as HalPipeline, PipelineId,
 };
-use volt_shader_spirv::SpirvModule;
 
 // ============================================================================
 // Dispatchable Handles & Structures
@@ -940,11 +940,11 @@ pub unsafe extern "C" fn vkCreateGraphicsPipelines(
             cull_mode: 0,
             front_face_ccw: true,
             blend_enabled: false,
-            src_factor: volt_raster::gl::ONE,
-            dst_factor: volt_raster::gl::ZERO,
+            src_factor: volt_gpu::raster::gl::ONE,
+            dst_factor: volt_gpu::raster::gl::ZERO,
             depth_test: false,
             depth_write: true,
-            depth_func: volt_raster::gl::LESS,
+            depth_func: volt_gpu::raster::gl::LESS,
             color_mask: 0x0f,
         };
 
@@ -1383,7 +1383,7 @@ mod tests {
             );
 
             // Load SPIR-V into shader module
-            let spirv_bytes = include_bytes!("../../shader-spirv/testdata/testdata_flip_frag.spv");
+            let spirv_bytes = include_bytes!("../../compiler/testdata/testdata_flip_frag.spv");
             let sm_info = VkShaderModuleCreateInfo {
                 sType: VkStructureType::VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
                 pNext: ptr::null(),

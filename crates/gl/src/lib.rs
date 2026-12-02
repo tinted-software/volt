@@ -21,10 +21,10 @@ pub mod glvnd;
 pub use crate::egl::*;
 #[cfg(all(feature = "std", target_os = "linux"))]
 pub use gbm::*;
-pub use volt_gles::types::*;
+pub use volt_gpu::gles::types::*;
 
 use core::ffi::c_char;
-pub use volt_gles::*;
+pub use volt_gpu::gles::*;
 
 /// Freestanding support (no `std`): the cdylib still needs a panic handler
 /// and a global allocator to link. A fixed-heap bump allocator is provided
@@ -418,7 +418,9 @@ pub fn get_gl_proc_address(name: &str) -> __eglMustCastToProperFunctionPointerTy
 
 #[used]
 static GLES_EXPORT_KEEP: [unsafe extern "C" fn(); 1] = [unsafe {
-    core::mem::transmute::<*const (), unsafe extern "C" fn()>(volt_gles::glMatrixMode as *const ())
+    core::mem::transmute::<*const (), unsafe extern "C" fn()>(
+        volt_gpu::gles::glMatrixMode as *const (),
+    )
 }];
 
 #[cfg(test)]
@@ -447,7 +449,7 @@ mod tests {
             glClear(GL_COLOR_BUFFER_BIT);
             assert_eq!(eglSwapBuffers(dpy, surf), EGL_TRUE);
 
-            let gl_ctx = volt_gles::gl_context::get_current_gl_context().unwrap();
+            let gl_ctx = volt_gpu::gles::gl_context::get_current_gl_context().unwrap();
             let gl = gl_ctx.lock();
             let img = gl.hal_device.image(gl.color_image.unwrap()).unwrap();
             let px = img.slice();

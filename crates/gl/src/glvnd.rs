@@ -13,7 +13,7 @@ use crate::eglBindAPI;
 use crate::eglCreatePixmapSurface;
 use alloc::sync::Arc;
 use core::ffi::{CStr, c_char, c_void};
-use volt_gles::types::*;
+use volt_gpu::gles::types::*;
 
 /// Pointer-sized attribute type used by eglGetPlatformDisplay (EGLAttrib).
 type EGLAttrib = isize;

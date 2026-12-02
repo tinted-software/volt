@@ -5,13 +5,13 @@ use alloc::collections::BTreeMap as HashMap;
 use alloc::sync::Arc;
 use core::ffi::{CStr, c_void};
 use core::sync::atomic::{AtomicU32, Ordering};
-use volt_gles::display_list::DisplayListRegistry;
-use volt_gles::gl_context::{CURRENT_CONTEXT, GlContext, set_current_gl_context};
-use volt_gles::sync::Mutex;
-use volt_gles::texture::TextureManager;
-use volt_gles::types::*;
+use volt_gpu::gles::display_list::DisplayListRegistry;
+use volt_gpu::gles::gl_context::{CURRENT_CONTEXT, GlContext, set_current_gl_context};
+use volt_gpu::gles::sync::Mutex;
+use volt_gpu::gles::texture::TextureManager;
+use volt_gpu::gles::types::*;
 #[cfg(all(feature = "std", target_os = "linux"))]
-use volt_wsi::x11::X11ShmSurface;
+use volt_gpu::wsi::x11::X11ShmSurface;
 // every surface-creation path returns EGL_BAD_ALLOC.
 
 pub struct EglSurfaceState {
@@ -20,23 +20,23 @@ pub struct EglSurfaceState {
     pub height: u32,
     pub native_window: NativeWindowType,
     pub swap_interval: EGLint,
-    pub hal_color_image: Option<volt_hal::ImageId>,
+    pub hal_color_image: Option<volt_gpu::hal::ImageId>,
     /// Next-frame zero-copy target: HAL image aliasing the acquired DRI3
     /// GEM slot mapping (dri3 path only).
     #[cfg(all(feature = "std", target_os = "linux"))]
-    pub hal_ext_color_image: Option<volt_hal::ImageId>,
+    pub hal_ext_color_image: Option<volt_gpu::hal::ImageId>,
     /// Device-owned fallback color image, presented via copy when the
     /// zero-copy ring has no slot available.
     #[cfg(all(feature = "std", target_os = "linux"))]
-    pub hal_fallback_color_image: Option<volt_hal::ImageId>,
-    pub hal_depth_image: Option<volt_hal::ImageId>,
+    pub hal_fallback_color_image: Option<volt_gpu::hal::ImageId>,
+    pub hal_depth_image: Option<volt_gpu::hal::ImageId>,
     #[cfg(all(feature = "std", target_os = "linux"))]
     pub x11_surface: Option<X11ShmSurface>,
     /// DRI3/Present zero-copy path; preferred over SHM when available.
     #[cfg(all(feature = "std", target_os = "linux"))]
-    pub dri3_surface: Option<volt_wsi::dri3::Dri3Surface>,
+    pub dri3_surface: Option<volt_gpu::wsi::dri3::Dri3Surface>,
     #[cfg(not(target_os = "linux"))]
-    pub sw_surface: volt_wsi::sw::SoftwareSurface,
+    pub sw_surface: volt_gpu::wsi::sw::SoftwareSurface,
 }
 
 pub struct EglContextState {
@@ -393,14 +393,14 @@ pub unsafe fn egl_create_window_surface(
     #[cfg(all(feature = "std", target_os = "linux"))]
     let dri3_surface = if win != 0 {
         // DRI3 first: zero-copy GEM buffer sharing + Present flips.
-        volt_wsi::dri3::Dri3Surface::new(win as u32, width, height)
+        volt_gpu::wsi::dri3::Dri3Surface::new(win as u32, width, height)
     } else {
         None
     };
 
     #[cfg(all(feature = "std", target_os = "linux"))]
     let x11_surface = if win != 0 && dri3_surface.is_none() {
-        let dpy_ptr = native_display_ptr() as *mut volt_wsi::x11::Display;
+        let dpy_ptr = native_display_ptr() as *mut volt_gpu::wsi::x11::Display;
         match unsafe { X11ShmSurface::new(dpy_ptr, win as u64, width, height) } {
             Ok(s) => Some(s),
             Err(_) => {
@@ -429,7 +429,7 @@ pub unsafe fn egl_create_window_surface(
         #[cfg(all(feature = "std", target_os = "linux"))]
         dri3_surface,
         #[cfg(not(target_os = "linux"))]
-        sw_surface: volt_wsi::sw::SoftwareSurface::new(width, height),
+        sw_surface: volt_gpu::wsi::sw::SoftwareSurface::new(width, height),
     }));
 
     {
@@ -466,14 +466,14 @@ pub unsafe fn egl_create_native_window_surface(
 
     #[cfg(all(feature = "std", any(target_os = "linux", target_os = "freebsd")))]
     let dri3_surface = if n.kind == ANGLE_WGPU_NATIVE_X11 {
-        volt_wsi::dri3::Dri3Surface::new(n.window as u32, width, height)
+        volt_gpu::wsi::dri3::Dri3Surface::new(n.window as u32, width, height)
     } else {
         None
     };
 
     #[cfg(all(feature = "std", any(target_os = "linux", target_os = "freebsd")))]
     let x11_surface = if n.kind == ANGLE_WGPU_NATIVE_X11 && dri3_surface.is_none() {
-        let dpy_ptr = n.display as *mut volt_wsi::x11::Display;
+        let dpy_ptr = n.display as *mut volt_gpu::wsi::x11::Display;
         match unsafe { X11ShmSurface::new(dpy_ptr, n.window, width, height) } {
             Ok(s) => Some(s),
             Err(_) => {
@@ -513,7 +513,7 @@ pub unsafe fn egl_create_native_window_surface(
         #[cfg(all(feature = "std", target_os = "linux"))]
         dri3_surface,
         #[cfg(not(target_os = "linux"))]
-        sw_surface: volt_wsi::sw::SoftwareSurface::new(width, height),
+        sw_surface: volt_gpu::wsi::sw::SoftwareSurface::new(width, height),
     }));
 
     {
@@ -643,10 +643,10 @@ pub unsafe fn egl_make_current(
             if surf.hal_color_image.is_none() {
                 let c_img = gl
                     .hal_device
-                    .create_image(volt_hal::Format::B8G8R8A8Unorm, w, h);
+                    .create_image(volt_gpu::hal::Format::B8G8R8A8Unorm, w, h);
                 let d_img = gl
                     .hal_device
-                    .create_image(volt_hal::Format::D32Sfloat, w, h);
+                    .create_image(volt_gpu::hal::Format::D32Sfloat, w, h);
                 surf.hal_color_image = Some(c_img);
                 #[cfg(all(feature = "std", target_os = "linux"))]
                 {
@@ -659,7 +659,7 @@ pub unsafe fn egl_make_current(
             gl.color_image = c_img;
             gl.depth_image = d_img;
 
-            gl.command_buffer.push(volt_hal::Cmd::BindAttachments {
+            gl.command_buffer.push(volt_gpu::hal::Cmd::BindAttachments {
                 color: c_img,
                 depth: d_img,
                 stencil: None,
@@ -735,7 +735,7 @@ pub unsafe fn egl_swap_buffers(_dpy: EGLDisplay, surface: EGLSurface) -> EGLBool
     }
 
     let surf_arc = Arc::from_raw(surface as *const Mutex<EglSurfaceState>);
-    if let Some(ctx_arc) = volt_gles::gl_context::get_current_gl_context() {
+    if let Some(ctx_arc) = volt_gpu::gles::gl_context::get_current_gl_context() {
         let mut ctx = ctx_arc.lock();
         let cmd = core::mem::take(&mut ctx.command_buffer);
         ctx.hal_device.submit(&cmd);
@@ -743,11 +743,12 @@ pub unsafe fn egl_swap_buffers(_dpy: EGLDisplay, surface: EGLSurface) -> EGLBool
         // Re-bind attachments for subsequent frame's draw calls
         let c_img = ctx.color_image;
         let d_img = ctx.depth_image;
-        ctx.command_buffer.push(volt_hal::Cmd::BindAttachments {
-            color: c_img,
-            depth: d_img,
-            stencil: None,
-        });
+        ctx.command_buffer
+            .push(volt_gpu::hal::Cmd::BindAttachments {
+                color: c_img,
+                depth: d_img,
+                stencil: None,
+            });
 
         #[cfg(all(feature = "std", target_os = "linux"))]
         {
@@ -787,7 +788,7 @@ pub unsafe fn egl_swap_buffers(_dpy: EGLDisplay, surface: EGLSurface) -> EGLBool
                 if let Some((_slot, ptr, pitch)) = dri3.acquire() {
                     let ext_id = ext_cid.unwrap_or_else(|| unsafe {
                         ctx.hal_device.create_image_external(
-                            volt_hal::Format::B8G8R8A8Unorm,
+                            volt_gpu::hal::Format::B8G8R8A8Unorm,
                             width,
                             height,
                             ptr,
@@ -805,18 +806,20 @@ pub unsafe fn egl_swap_buffers(_dpy: EGLDisplay, surface: EGLSurface) -> EGLBool
                     }
                     s.hal_color_image = Some(ext_id);
                     s.hal_ext_color_image = Some(ext_id);
-                    ctx.command_buffer.push(volt_hal::Cmd::BindAttachments {
-                        color: Some(ext_id),
-                        depth: depth_cid,
-                        stencil: None,
-                    });
+                    ctx.command_buffer
+                        .push(volt_gpu::hal::Cmd::BindAttachments {
+                            color: Some(ext_id),
+                            depth: depth_cid,
+                            stencil: None,
+                        });
                 } else {
                     s.hal_color_image = s.hal_fallback_color_image;
-                    ctx.command_buffer.push(volt_hal::Cmd::BindAttachments {
-                        color: s.hal_fallback_color_image,
-                        depth: depth_cid,
-                        stencil: None,
-                    });
+                    ctx.command_buffer
+                        .push(volt_gpu::hal::Cmd::BindAttachments {
+                            color: s.hal_fallback_color_image,
+                            depth: depth_cid,
+                            stencil: None,
+                        });
                 }
             } else if let Some(ref mut x11) = s.x11_surface
                 && let Some(c_id) = fallback_cid
@@ -829,7 +832,7 @@ pub unsafe fn egl_swap_buffers(_dpy: EGLDisplay, surface: EGLSurface) -> EGLBool
         }
         #[cfg(not(target_os = "linux"))]
         {
-            use volt_platform::{PixelFormat, Surface};
+            use volt_gpu::hal::{PixelFormat, Surface};
             let mut surf_guard = surf_arc.lock();
             if let Some(c_id) = surf_guard.hal_color_image
                 && let Some(img) = ctx.hal_device.image(c_id)
@@ -838,7 +841,7 @@ pub unsafe fn egl_swap_buffers(_dpy: EGLDisplay, surface: EGLSurface) -> EGLBool
                 let h = surf_guard.height;
                 let pitch = img.row_pitch;
                 let fmt = match img.format {
-                    volt_hal::Format::B8G8R8A8Unorm => PixelFormat::B8G8R8A8Unorm,
+                    volt_gpu::hal::Format::B8G8R8A8Unorm => PixelFormat::B8G8R8A8Unorm,
                     _ => PixelFormat::R8G8B8A8Unorm,
                 };
                 surf_guard.sw_surface.present(w, h, pitch, fmt, img.slice());
@@ -902,10 +905,10 @@ pub unsafe fn egl_resize_surface(surface: EGLSurface, width: u32, height: u32) -
         if surf.hal_color_image.is_none() {
             let c_img = gl
                 .hal_device
-                .create_image(volt_hal::Format::B8G8R8A8Unorm, w, h);
+                .create_image(volt_gpu::hal::Format::B8G8R8A8Unorm, w, h);
             let d_img = gl
                 .hal_device
-                .create_image(volt_hal::Format::D32Sfloat, w, h);
+                .create_image(volt_gpu::hal::Format::D32Sfloat, w, h);
             surf.hal_color_image = Some(c_img);
             #[cfg(all(feature = "std", target_os = "linux"))]
             {
@@ -918,7 +921,7 @@ pub unsafe fn egl_resize_surface(surface: EGLSurface, width: u32, height: u32) -
         gl.color_image = c_img;
         gl.depth_image = d_img;
 
-        gl.command_buffer.push(volt_hal::Cmd::BindAttachments {
+        gl.command_buffer.push(volt_gpu::hal::Cmd::BindAttachments {
             color: c_img,
             depth: d_img,
             stencil: None,

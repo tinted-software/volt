@@ -3,6 +3,7 @@ name = "volt-vulkan"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 description = "Vulkan ICD implementation for Volt."
 
 [lib]
@@ -11,14 +12,13 @@ crate-type = ["rlib", "cdylib"]
 
 [features]
 default = ["std"]
-std = ["volt-hal/std"]
+std = ["volt-gpu/std"]
 capi = []
 
 [dependencies]
 smallvec.workspace = true
-volt-hal.workspace = true
-volt-shader-spirv.workspace = true
-volt-raster.workspace = true
+volt-gpu = { workspace = true, default-features = false }
+volt-compiler = { workspace = true, default-features = false, features = ["spirv"] }
 hashbrown.workspace = true
 bytemuck.workspace = true
 

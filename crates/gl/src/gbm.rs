@@ -1,4 +1,4 @@
-//! Vantage GBM — `gbm.h`-compatible Generic Buffer Manager over [`volt_wsi::drm`].
+//! Vantage GBM — `gbm.h`-compatible Generic Buffer Manager over [`volt_gpu::wsi::drm`].
 //!
 //! Rust replacement for Mesa's `libgbm` backend (`gbm_dri`). Exports the
 //! complete public `gbm.h` symbol set as a `cdylib` so compositors and
@@ -24,7 +24,7 @@ use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::ffi::{c_char, c_int, c_uint, c_ulong, c_void};
 use core::mem::ManuallyDrop;
 use spin::Mutex;
-use volt_wsi::drm::{
+use volt_gpu::wsi::drm::{
     DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_INVALID, DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_RGB565,
     DRM_FORMAT_XRGB8888, DrmDevice, GemBuffer,
 };

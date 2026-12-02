@@ -99,7 +99,7 @@ pub fn run(path: &Path, args: &[OsString], env: &[(OsString, OsString)]) -> Resu
     };
     cpu.system.spsel = false;
     cpu.system.daif = 0;
-    let mut cache = Cache::new(volt_host::HostExecMemory);
+    let mut cache = Cache::new(volt_compiler::target::HostExecMemory);
     let result = (|| {
         loop {
             cache.run_block(&mut cpu, |_, address, into| fetch(&space, address, into))?;

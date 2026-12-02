@@ -4,14 +4,9 @@ set -euo pipefail
 TARGET="aarch64-unknown-none"
 
 BAREMETAL_CRATES=(
-  "volt-platform"
-  "volt-target-core"
-  "volt-emulator-core"
-  "volt-shader-abi"
-  "volt-raster"
-  "volt-shader"
-  "volt-hal"
-  "volt-gles"
+  "volt-compiler"
+  "volt-gpu"
+  "volt-emulator"
 )
 
 if ! rustup target list --installed | grep -qx "$TARGET"; then
@@ -23,6 +18,12 @@ for crate in "${BAREMETAL_CRATES[@]}"; do
   echo "==> Checking $crate ($TARGET, --no-default-features)"
   cargo check -p "$crate" --target "$TARGET" --no-default-features
 done
+
+echo "==> Checking volt-compiler ($TARGET, --no-default-features --features aarch64)"
+cargo check -p volt-compiler --target "$TARGET" --no-default-features --features aarch64
+
+echo "==> Checking volt-gpu ($TARGET, --no-default-features --features gles)"
+cargo check -p volt-gpu --target "$TARGET" --no-default-features --features gles
 
 echo "==> Building volt-baremetal ($TARGET, release)"
 (cd crates/baremetal && cargo build --release)

@@ -147,9 +147,9 @@ checksum = "413d67b29ef1021b4d60f4aa1e925ca031751e213832b4b1d588fae623c05c60"
 
 [[package]]
 name = "convert_case"
-version = "0.11.0"
+version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "affbf0190ed2caf063e3def54ff444b449371d55c58e513a95ab98eca50adb49"
+checksum = "1af709f1f33454bf52eadfc8c78b3b9ef9cb26fb54d16dc9cd9a7299f899fd1b"
 dependencies = [
  "unicode-segmentation",
 ]
@@ -189,9 +189,9 @@ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
 name = "hashbrown"
-version = "0.17.1"
+version = "0.17.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
+checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 dependencies = [
  "allocator-api2",
  "equivalent",
@@ -226,6 +226,12 @@ checksum = "6928282826c822ad91bf1c9a1cb90a30ba1c26770749929b4656cd6be829cd7c"
 dependencies = [
  "rustversion",
 ]
+
+[[package]]
+name = "libc"
+version = "0.2.191"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "libm"
@@ -276,9 +282,9 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
 name = "object"
-version = "0.40.0"
+version = "0.41.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dd229a0361b9d0d4396176e02d65897f487eebeab7caa6d443855ee152ca0b9c"
+checksum = "11dbdb66876026054e4ffc8d757d862bdf5df5aebd5c0b95a41f17832a94f7d2"
 dependencies = [
  "crc32fast",
  "hashbrown",
@@ -294,9 +300,9 @@ checksum = "0b61fbf7ec37342ce171d9f5e3b82be74bda6c4e84e3b28338a03d553913e6aa"
 
 [[package]]
 name = "pliron"
-version = "0.19.0"
+version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6d59d619aada2eb8f68bacac30cfa373f4e247c7667cdac69370f5eaf0b87178"
+checksum = "7395b93d3fc99ee1923027fedead143eb63e4c76b6f6f6d79ebfac6698956317"
 dependencies = [
  "awint",
  "combine",
@@ -321,9 +327,9 @@ dependencies = [
 
 [[package]]
 name = "pliron-derive"
-version = "0.19.0"
+version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a4e9d7f08f5162e44988420d46a12bd9aa776a9c5a0bee5d1555741060c87a73"
+checksum = "245f8ea25d8ddcaf04e3342be709b4f257cef2c2c15b99d263955d6f073796cd"
 dependencies = [
  "combine",
  "convert_case",
@@ -336,9 +342,9 @@ dependencies = [
 
 [[package]]
 name = "pliron-llvm"
-version = "0.19.0"
+version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8b04f59dc2ac2198d67f24775a5d5b37f7d4da1feedc893cd43f2cb7d8ff1d9a"
+checksum = "5b027d3174757ccc3a96ae971aa4e7904439a3082a3550bc01361369c3ab073f"
 dependencies = [
  "bitflags",
  "log",
@@ -453,9 +459,9 @@ dependencies = [
 
 [[package]]
 name = "smallvec"
-version = "1.16.5"
+version = "1.16.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "149309498a5f7334b12ddae0cad8aba81ce785fe91755068867e017cf98fee46"
+checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 
 [[package]]
 name = "spin"
@@ -528,94 +534,44 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 name = "volt-baremetal"
 version = "0.1.0"
 dependencies = [
- "volt-emulator-core",
- "volt-hal",
- "volt-platform",
- "volt-raster",
- "volt-target-core",
+ "volt-compiler",
+ "volt-emulator",
+ "volt-gpu",
 ]
 
 [[package]]
-name = "volt-codegen"
+name = "volt-compiler"
 version = "0.1.0"
 dependencies = [
  "hashbrown",
+ "libc",
+ "object",
  "pliron",
  "pliron-llvm",
 ]
 
 [[package]]
-name = "volt-codegen-gfx10"
-version = "0.1.0"
-dependencies = [
- "pliron",
- "volt-codegen",
-]
-
-[[package]]
-name = "volt-emulator-core"
+name = "volt-emulator"
 version = "0.1.0"
 dependencies = [
  "hashbrown",
  "libm",
  "spin",
- "volt-hal",
- "volt-ir",
- "volt-platform",
- "volt-target-core",
+ "volt-compiler",
+ "volt-gpu",
 ]
 
 [[package]]
-name = "volt-hal"
+name = "volt-gpu"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
  "hashbrown",
- "smallvec",
- "volt-raster",
- "volt-shader",
- "volt-shader-abi",
-]
-
-[[package]]
-name = "volt-ir"
-version = "0.1.0"
-
-[[package]]
-name = "volt-platform"
-version = "0.1.0"
-
-[[package]]
-name = "volt-raster"
-version = "0.1.0"
-dependencies = [
- "bytemuck",
- "libm",
-]
-
-[[package]]
-name = "volt-shader"
-version = "0.1.0"
-dependencies = [
  "libm",
  "pliron",
  "pliron-llvm",
- "volt-codegen",
- "volt-codegen-gfx10",
- "volt-raster",
- "volt-shader-abi",
-]
-
-[[package]]
-name = "volt-shader-abi"
-version = "0.1.0"
-
-[[package]]
-name = "volt-target-core"
-version = "0.1.0"
-dependencies = [
- "object",
- "volt-ir",
+ "smallvec",
+ "volt-compiler",
 ]
 
 [[package]]

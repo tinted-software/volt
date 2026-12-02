@@ -2,7 +2,7 @@
 //!
 //! 1. Drops from EL2 to EL1 (if needed) and enables a 1:1 identity-mapped MMU
 //!    (Normal WB cacheable RAM + Device-nGnRnE MMIO) + FP/NEON.
-//! 2. Runs an AArch64 guest program through `volt-emulator-core`'s DBT.
+//! 2. Runs an AArch64 guest program through `volt-emulator`'s DBT.
 //! 3. Draws a triangle with `volt-hal` (software) into a 64x64 BGRA framebuffer.
 //! 4. Reports results over PL011 UART and shuts down QEMU via PSCI.
 
@@ -17,12 +17,12 @@ use alloc::vec;
 use core::fmt::Write;
 use core::panic::PanicInfo;
 use platform::{ArmTimer, BareExecMemory, UartConsole, psci_system_off};
-use volt_emulator_core::devices::{Gicv2, Pl011};
-use volt_emulator_core::memory::{GuestMemory, PhysicalMemory, Region};
-use volt_emulator_core::system::{Exit, Machine};
-use volt_hal::{Cmd, CommandBuffer, Device, Format, Pipeline, Vertex};
-use volt_platform::Clock;
-use volt_raster::gl;
+use volt_emulator::Clock;
+use volt_emulator::devices::{Gicv2, Pl011};
+use volt_emulator::memory::{GuestMemory, PhysicalMemory, Region};
+use volt_emulator::system::{Exit, Machine};
+use volt_gpu::hal::{Cmd, CommandBuffer, Device, Format, Pipeline, Vertex};
+use volt_gpu::raster::gl;
 
 #[repr(C, align(4096))]
 struct PageTable([u64; 512]);

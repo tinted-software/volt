@@ -1,0 +1,42 @@
+[package]
+name = "volt-gpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-Rust software/AMDGPU rasterizer, HAL, DRM, WSI, and GLES 1.1 graphics stack"
+
+[features]
+default = []
+std = ["dep:libloading"]
+amdgpu = ["dep:volt-compiler"]
+drm = []
+wsi = ["drm", "dep:spin", "dep:libc"]
+gles = ["dep:glam", "dep:spin"]
+
+[dependencies]
+bytemuck.workspace = true
+hashbrown.workspace = true
+libm.workspace = true
+smallvec.workspace = true
+glam = { workspace = true, optional = true }
+spin = { workspace = true, optional = true }
+volt-compiler = { workspace = true, default-features = false, optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = { workspace = true, optional = true }
+libloading = { version = "0.9.1", default-features = false, optional = true }
+
+[build-dependencies]
+bytemuck.workspace = true
+libm.workspace = true
+pliron.workspace = true
+pliron-llvm.workspace = true
+volt-compiler = { workspace = true, default-features = false, features = ["amdgpu"] }
+
+[dev-dependencies]
+pliron.workspace = true
+pliron-llvm.workspace = true
+volt-compiler = { workspace = true, default-features = false, features = ["amdgpu"] }
+
+[lints]
+workspace = true
