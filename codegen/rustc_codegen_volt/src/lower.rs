@@ -1189,6 +1189,7 @@ impl<'tcx, 'a> FnLowerer<'tcx, 'a> {
                     | CastKind::PtrToPtr
                     | CastKind::FnPtrToPtr
                     | CastKind::PointerCoercion(..)
+                    | CastKind::BoxDerefTransmute
                     | CastKind::Transmute => {
                         let ty = self.scalar_type(*to_ty).unwrap_or_else(|| {
                             let layout = self.layout(*to_ty);
