@@ -1,6 +1,9 @@
 // Rust selector boundary tests for the Vulcan-derived AArch64 port (Apache-2.0).
 use super::isel::*;
 
+#[cfg(target_arch = "aarch64")]
+use crate::ir::function::{CmpOp, Compare, EdgeDesc, Load};
+
 use crate::ir::function::{Arith, BinOp, Function, Opcode, Ret, Terminator};
 use crate::ir::types::{FloatKind, IntDesc, Type, TypeKind};
 

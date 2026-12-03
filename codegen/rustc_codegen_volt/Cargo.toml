@@ -1,0 +1,14 @@
+[package]
+name = "rustc_codegen_volt"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "rustc codegen backend targeting volt-compiler"
+
+[lib]
+crate-type = ["dylib"]
+
+[dependencies]
+volt-compiler = { path = "../../crates/compiler" }
+
+[workspace]
