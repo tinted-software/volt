@@ -18,6 +18,7 @@ extern crate rustc_hir;
 extern crate rustc_middle;
 extern crate rustc_session;
 extern crate rustc_span;
+extern crate rustc_symbol_mangling;
 extern crate rustc_target;
 
 use std::any::Any;
@@ -44,6 +45,7 @@ use rustc_span::Symbol;
 
 use volt_compiler::target::x86_64::link::Module;
 
+mod allocator;
 mod lower;
 
 #[derive(Default)]
@@ -114,11 +116,13 @@ impl ExtraBackendMethods for VoltDriver {
 
     fn codegen_allocator(
         &self,
-        _tcx: TyCtxt<'_>,
+        tcx: TyCtxt<'_>,
         _module_name: &str,
-        _methods: &[rustc_ast::expand::allocator::AllocatorMethod],
+        methods: &[rustc_ast::expand::allocator::AllocatorMethod],
     ) -> Self::Module {
-        panic!("allocator shims are not supported by rustc_codegen_volt yet")
+        let mut module = VoltModule::default();
+        allocator::codegen_allocator(tcx, &mut module, methods);
+        module
     }
 
     fn compile_codegen_unit(
@@ -134,7 +138,7 @@ impl ExtraBackendMethods for VoltDriver {
             match mono_item {
                 MonoItem::Fn(instance) => {
                     let symbol = tcx.symbol_name(instance).name.to_string();
-                    let f = lower::codegen_fn(tcx, instance, item_data.linkage);
+                    let f = lower::codegen_fn(tcx, instance, item_data.linkage, &mut module.module);
                     module.module.add_function(&symbol, f);
                 }
                 MonoItem::Static(def_id) => {
