@@ -576,6 +576,8 @@ impl Ctx<'_> {
                 self.e.setcc(10, R11);
                 self.e.rr(None, &[0x09], R11, R10, false);
             }
+            // setcc only defines the low byte; normalize the bool to 0/1.
+            self.e.alu_imm(4, R10, 1, false);
             self.put(r, R10);
         } else {
             self.get(c.lhs, R10);
@@ -615,6 +617,8 @@ impl Ctx<'_> {
                 }
             };
             self.e.setcc(cc, R10);
+            // setcc only defines the low byte; normalize the bool to 0/1.
+            self.e.alu_imm(4, R10, 1, false);
             self.put(r, R10);
         }
         Ok(())

@@ -2,3 +2,4 @@
 /examples/baremetal/target/
 .cache/
 .DS_Store
+rustc-ice-*.txt
