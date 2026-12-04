@@ -30,3 +30,4 @@ run_test() {
 
 run_test nostd_exit 42
 run_test alloc_raw 7
+run_test alloc_box 7

@@ -139,6 +139,9 @@ impl ExtraBackendMethods for VoltDriver {
                 MonoItem::Fn(instance) => {
                     let symbol = tcx.symbol_name(instance).name.to_string();
                     let f = lower::codegen_fn(tcx, instance, item_data.linkage, &mut module.module);
+                    if std::env::var_os("VOLT_DUMP_IR").is_some() {
+                        eprintln!("=== {symbol}\n{f:?}");
+                    }
                     module.module.add_function(&symbol, f);
                 }
                 MonoItem::Static(def_id) => {

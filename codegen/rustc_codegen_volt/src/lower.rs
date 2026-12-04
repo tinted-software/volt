@@ -83,7 +83,6 @@ struct FnLowerer<'tcx, 'a> {
     ptr_ty: Type,
     sret: Option<Value>,
     module: &'a mut Module,
-    anon_counter: usize,
 }
 
 impl<'tcx, 'a> FnLowerer<'tcx, 'a> {
@@ -119,7 +118,6 @@ impl<'tcx, 'a> FnLowerer<'tcx, 'a> {
             ptr_ty,
             sret: None,
             module,
-            anon_counter: 0,
         }
     }
 
@@ -313,7 +311,13 @@ impl<'tcx, 'a> FnLowerer<'tcx, 'a> {
 
         // Store incoming ABI arguments into their MIR locals.
         let mut abi_index = 0;
-        for (arg_index, arg) in self.fn_abi.args.iter().enumerate() {
+        for (arg_index, arg) in self
+            .fn_abi
+            .args
+            .iter()
+            .enumerate()
+            .take(self.body.arg_count)
+        {
             let local = mir::Local::from_usize(arg_index + 1);
             let Some(ptr) = self.local_ptrs[local.index()] else {
                 continue;
@@ -406,10 +410,10 @@ impl<'tcx, 'a> FnLowerer<'tcx, 'a> {
                 .span_fatal(self.body.span, "ZST place has no address")
         });
         let mut ty = self.local_tys[place.local.index()];
+        let mut layout = self.layout(ty);
         for elem in place.projection.iter() {
             match elem {
                 PlaceElem::Deref => {
-                    let layout = self.layout(ty);
                     ptr = match layout.backend_repr {
                         BackendRepr::Scalar(_) => self.load_scalar(block, ptr, ty),
                         BackendRepr::ScalarPair { .. } => {
@@ -435,16 +439,24 @@ impl<'tcx, 'a> FnLowerer<'tcx, 'a> {
                             format!("deref of non-pointer type {ty:?}"),
                         ),
                     };
+                    layout = self.layout(ty);
                 }
                 PlaceElem::Field(field, field_ty) => {
-                    let layout = self.layout(ty);
                     let offset = layout.fields.offset(field.index()).bytes();
                     ptr = self.ptr_add(block, ptr, offset as i64);
                     ty = field_ty;
+                    layout = self.layout(ty);
                 }
-                PlaceElem::Downcast(..) => {}
+                PlaceElem::Downcast(_, variant) => {
+                    layout = layout.for_variant(
+                        &rustc_middle::ty::layout::LayoutCx::new(
+                            self.tcx,
+                            TypingEnv::fully_monomorphized(),
+                        ),
+                        variant,
+                    );
+                }
                 PlaceElem::ConstantIndex { offset, min_length, from_end } => {
-                    let layout = self.layout(ty);
                     let elem_size = match *ty.kind() {
                         ty::Array(elem, _) | ty::Slice(elem) => self.layout(elem).size.bytes(),
                         _ => self.tcx.dcx().span_fatal(
@@ -458,7 +470,6 @@ impl<'tcx, 'a> FnLowerer<'tcx, 'a> {
                         offset
                     };
                     ptr = self.ptr_add(block, ptr, (index * elem_size) as i64);
-                    let _ = layout;
                 }
                 other => self.tcx.dcx().span_fatal(
                     self.body.span,
@@ -529,8 +540,10 @@ impl<'tcx, 'a> FnLowerer<'tcx, 'a> {
     fn anon_allocation_symbol(&mut self, alloc_id: rustc_middle::mir::interpret::AllocId) -> String {
         use rustc_middle::mir::interpret::GlobalAlloc;
 
-        let name = format!(".Lvolt_anon_{}", self.anon_counter);
-        self.anon_counter += 1;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static ANON_COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let id = ANON_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let name = format!(".Lvolt_anon_{id}");
         let alloc = match self.tcx.global_alloc(alloc_id) {
             GlobalAlloc::Memory(alloc) => alloc,
             other => self.tcx.dcx().span_fatal(
@@ -697,6 +710,11 @@ impl<'tcx, 'a> FnLowerer<'tcx, 'a> {
             | StatementKind::Coverage(_)
             | StatementKind::ConstEvalCounter
             | StatementKind::BackwardIncompatibleDropHint { .. } => {}
+            StatementKind::SetDiscriminant { place, variant_index } => {
+                let ty = self.mono(place.ty(&self.body.local_decls, self.tcx).ty);
+                let ptr = self.place_addr(block, **place);
+                self.write_discriminant(block, ptr, ty, *variant_index);
+            }
             StatementKind::Intrinsic(intrinsic) => match &**intrinsic {
                 mir::NonDivergingIntrinsic::Assume(_) => {}
                 mir::NonDivergingIntrinsic::CopyNonOverlapping(copy) => {
@@ -735,10 +753,6 @@ impl<'tcx, 'a> FnLowerer<'tcx, 'a> {
                     self.func.append_void_call(block, "memcpy", &[dst, src, bytes]);
                 }
             },
-            other => self.tcx.dcx().span_fatal(
-                statement.source_info.span,
-                format!("unsupported MIR statement {other:?}"),
-            ),
         }
     }
 
@@ -767,6 +781,38 @@ impl<'tcx, 'a> FnLowerer<'tcx, 'a> {
             }
         }
         assert_eq!(size, 0);
+    }
+
+    fn write_discriminant(
+        &mut self,
+        block: volt_compiler::ir::function::Block,
+        ptr: Value,
+        ty: Ty<'tcx>,
+        variant: rustc_abi::VariantIdx,
+    ) {
+        let layout = self.layout(ty);
+        let rustc_abi::Variants::Multiple { tag, tag_field, .. } = &layout.variants else {
+            return;
+        };
+        let tag = *tag;
+        let offset = layout.fields.offset(tag_field.index()).bytes();
+        let tag_ty = self.abi_scalar_type(tag);
+        let value = match self.tcx.tag_for_variant(
+            TypingEnv::fully_monomorphized().as_query_input((ty, variant)),
+        ) {
+            Some(tag_value) => {
+                let bits = tag_value.to_bits(tag_value.size());
+                self.func
+                    .append_inst(block, tag_ty, Opcode::Iconst(bits as i64))
+            }
+            // Untagged variant of a niche-encoded enum: the payload itself
+            // encodes the variant (any value outside the niche tags), so
+            // there is nothing to write. Writing a constant would corrupt
+            // the tag and misclassify the variant.
+            None => return,
+        };
+        let tag_ptr = self.ptr_add(block, ptr, offset as i64);
+        self.func.append_store(block, value, tag_ptr);
     }
 
     fn assign(
@@ -1009,6 +1055,9 @@ impl<'tcx, 'a> FnLowerer<'tcx, 'a> {
                     },
                 }
             }
+            if let AggregateKind::Adt(_, variant, _, _, _) = kind {
+                self.write_discriminant(block, ptr, place_ty, *variant);
+            }
             return;
         }
         let value = self.rvalue(block, rvalue, place_ty);
@@ -1191,6 +1240,23 @@ impl<'tcx, 'a> FnLowerer<'tcx, 'a> {
                     | CastKind::PointerCoercion(..)
                     | CastKind::BoxDerefTransmute
                     | CastKind::Transmute => {
+                        if matches!(to_ty.kind(), ty::Bool) {
+                            let bool_ty = self.func.types.intern(TypeKind::Bool);
+                            let zero = self.func.append_inst(
+                                block,
+                                self.func.value_type(value),
+                                Opcode::Iconst(0),
+                            );
+                            return self.func.append_inst(
+                                block,
+                                bool_ty,
+                                Opcode::Icmp(Compare {
+                                    op: CmpOp::Ne,
+                                    lhs: value,
+                                    rhs: zero,
+                                }),
+                            );
+                        }
                         let ty = self.scalar_type(*to_ty).unwrap_or_else(|| {
                             let layout = self.layout(*to_ty);
                             match layout.backend_repr {
@@ -1273,16 +1339,30 @@ impl<'tcx, 'a> FnLowerer<'tcx, 'a> {
                 match op {
                     UnOp::Not => {
                         let ty = self.scalar_type(result_ty).unwrap();
-                        let mask = self.func.append_inst(block, ty, Opcode::Iconst(-1));
-                        self.func.append_inst(
-                            block,
-                            ty,
-                            Opcode::Arith(Arith {
-                                op: VBinOp::BitXor,
-                                lhs: value,
-                                rhs: mask,
-                            }),
-                        )
+                        if matches!(self.func.types.type_kind(ty), TypeKind::Bool) {
+                            let zero = self.func.append_inst(block, ty, Opcode::Iconst(0));
+                            let bool_ty = self.func.types.intern(TypeKind::Bool);
+                            self.func.append_inst(
+                                block,
+                                bool_ty,
+                                Opcode::Icmp(Compare {
+                                    op: CmpOp::Eq,
+                                    lhs: value,
+                                    rhs: zero,
+                                }),
+                            )
+                        } else {
+                            let mask = self.func.append_inst(block, ty, Opcode::Iconst(-1));
+                            self.func.append_inst(
+                                block,
+                                ty,
+                                Opcode::Arith(Arith {
+                                    op: VBinOp::BitXor,
+                                    lhs: value,
+                                    rhs: mask,
+                                }),
+                            )
+                        }
                     }
                     UnOp::Neg => {
                         let ty = self.scalar_type(result_ty).unwrap();
@@ -1353,10 +1433,11 @@ impl<'tcx, 'a> FnLowerer<'tcx, 'a> {
                         result_ty,
                         Opcode::Iconst(discr.val as i64),
                     );
-                    match self.tcx.tag_for_variant(
+                    let variant_tag = self.tcx.tag_for_variant(
                         TypingEnv::fully_monomorphized()
                             .as_query_input((place_ty, variant)),
-                    ) {
+                    );
+                    match variant_tag {
                         Some(tag_scalar) => {
                             let bits = tag_scalar.to_bits(tag_scalar.size());
                             let tag_const = self.func.append_inst(
@@ -1424,8 +1505,25 @@ impl<'tcx, 'a> FnLowerer<'tcx, 'a> {
             TerminatorKind::SwitchInt { discr, targets } => {
                 self.switch_int(block, discr, targets);
             }
-            TerminatorKind::Assert { cond, target, .. } => {
-                let cond = self.operand(block, cond);
+            TerminatorKind::Assert {
+                cond, expected, target, ..
+            } => {
+                let value = self.operand(block, cond);
+                // Branch on `cond == expected` (MIR asserts panic when the
+                // condition does not match the expected value).
+                let bool_ty = self.func.types.intern(TypeKind::Bool);
+                let expected_value =
+                    self.func
+                        .append_inst(block, bool_ty, Opcode::Iconst(*expected as i64));
+                let cond = self.func.append_inst(
+                    block,
+                    bool_ty,
+                    Opcode::Icmp(Compare {
+                        op: CmpOp::Eq,
+                        lhs: value,
+                        rhs: expected_value,
+                    }),
+                );
                 let target_block = self.block_for(*target);
                 let trap_block = self.func.append_block();
                 self.func.append_if(
