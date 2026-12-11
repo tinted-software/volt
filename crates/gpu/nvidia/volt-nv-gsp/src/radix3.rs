@@ -105,6 +105,48 @@ pub fn build_radix3_contiguous(
     Ok(layout)
 }
 
+/// Populates a 3-level Radix-3 page table in `table_buf` from a slice of non-contiguous
+/// 4 KiB DMA page addresses (`page_dma_addrs`), with zero heap allocation.
+///
+/// This is the standard path for mapping large (~60 MiB) GSP firmware images without
+/// requiring 60 MiB of physically contiguous kernel memory.
+pub fn build_radix3_scatter(
+    table_buf: &mut [u8],
+    table_dma_base: u64,
+    page_dma_addrs: &[u64],
+) -> Result<Radix3Layout> {
+    if page_dma_addrs.is_empty() {
+        return Err(Error::InvalidEncoding);
+    }
+    let data_size = page_dma_addrs
+        .len()
+        .checked_mul(GSP_PAGE_SIZE)
+        .ok_or(Error::OutOfMemory)?;
+    let layout = Radix3Layout::compute(data_size)?;
+    if table_buf.len() < layout.table_bytes() {
+        return Err(Error::BufferTooSmall);
+    }
+
+    table_buf[..layout.table_bytes()].fill(0);
+
+    let l1_off = layout.l1_offset();
+    let l2_off = layout.l2_offset();
+
+    for i in 0..layout.l1_pages {
+        let addr = table_dma_base + (l1_off + i * GSP_PAGE_SIZE) as u64;
+        write_u64_le(table_buf, i * 8, addr);
+    }
+    for i in 0..layout.l2_pages {
+        let addr = table_dma_base + (l2_off + i * GSP_PAGE_SIZE) as u64;
+        write_u64_le(table_buf, l1_off + i * 8, addr);
+    }
+    for (i, &page_dma) in page_dma_addrs.iter().enumerate() {
+        write_u64_le(table_buf, l2_off + i * 8, page_dma);
+    }
+
+    Ok(layout)
+}
+
 #[inline]
 fn write_u64_le(buf: &mut [u8], offset: usize, val: u64) {
     buf[offset..offset + 8].copy_from_slice(&val.to_le_bytes());

@@ -5,6 +5,8 @@
 
 #![no_std]
 
+pub mod fmc;
+pub mod fsp;
 pub mod fw;
 pub mod payload;
 pub mod queue;
@@ -13,13 +15,24 @@ pub mod rpc;
 pub mod sequencer;
 pub mod wpr;
 
-pub use fw::{FmcFirmwareSlices, GspFirmwareSlices, find_elf_section};
+pub use fmc::{
+    FmcBootDmaAddrs, GSP_FMC_BOOT_PARAMS_MAGIC, GspDmaTarget, GspFmcBootParams,
+    program_fmc_boot_regs, reset_gsp_engine, start_fmc_and_wait_br,
+};
+pub use fsp::{
+    FSP_COT_PACKET_SIZE, FspCmdResponse, FspCotParams, MCTP_HEADER_SINGLE_PACKET,
+    MCTP_MSG_HEADER_COT, NVDM_PAYLOAD_COT_SIZE, encode_fsp_cot_packet, send_fsp_emem_packet,
+    wait_fsp_secure_boot,
+};
+pub use fw::{FmcFirmwareSlices, GspFirmwareSlices, NvFwBootloader, find_elf_section};
 pub use payload::{
     GspSystemInfo, RegistryEntry, RegistryType, RegistryValue, RmAllocHeader, RmControlHeader,
     RmFreeParams, encode_registry_table,
 };
 pub use queue::{GSP_MSG_ELEMENT_HEADER_SIZE, GSP_PAGE_SIZE, GspMsgElementHeader, GspRingQueue};
-pub use radix3::{RADIX3_ENTRIES_PER_PAGE, Radix3Layout, build_radix3_contiguous};
+pub use radix3::{
+    RADIX3_ENTRIES_PER_PAGE, Radix3Layout, build_radix3_contiguous, build_radix3_scatter,
+};
 pub use rpc::{GSP_RPC_HEADER_VERSION, GSP_RPC_SIGNATURE, GspRpcHeader, RpcFunction};
 pub use sequencer::{CpuSequencerHeader, SeqCmd, execute_cpu_sequencer};
 pub use wpr::{

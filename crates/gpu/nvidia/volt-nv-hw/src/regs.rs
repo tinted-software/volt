@@ -36,6 +36,14 @@ pub mod gsp {
     pub const FALCON_DMATRFMOFFS: usize = 0x0114;
     pub const FALCON_DMATRFCMD: usize = 0x0118;
     pub const FALCON_DMATRFFBOFFS: usize = 0x011C;
+    pub const FALCON_ENGINE: usize = 0x03C0;
+
+    /// `FALCON_ENGINE` reset control and FSM status bits (Hopper/Blackwell).
+    pub const FALCON_ENGINE_RESET_DEASSERT: u32 = 0;
+    pub const FALCON_ENGINE_RESET_ASSERT: u32 = 1;
+    pub const FALCON_ENGINE_RESET_STATUS_MASK: u32 = 0x7 << 8;
+    pub const FALCON_ENGINE_RESET_STATUS_ASSERTED: u32 = 0x0 << 8;
+    pub const FALCON_ENGINE_RESET_STATUS_DEASSERTED: u32 = 0x2 << 8;
 
     /// GSP command/message queue doorbell registers relative to `NV_PGSP_BASE`.
     /// Host writes `QUEUE_HEAD(0)` to ring the GSP command queue doorbell,
@@ -47,20 +55,60 @@ pub mod gsp {
 
     /// RISC-V subsystem registers relative to `NV_PGSP_BASE`.
     pub const RISCV_CPUCTL: usize = 0x1388;
-    pub const RISCV_BCR_CTRL: usize = 0x1668;
     pub const RISCV_BR_RETCODE: usize = 0x165C;
+    pub const RISCV_BCR_CTRL: usize = 0x1668;
+    pub const RISCV_BCR_DMACFG: usize = 0x166C;
+    pub const RISCV_BCR_DMAADDR_PKCPARAM_LO: usize = 0x1670;
+    pub const RISCV_BCR_DMAADDR_PKCPARAM_HI: usize = 0x1674;
+    pub const RISCV_BCR_DMAADDR_FMCCODE_LO: usize = 0x1678;
+    pub const RISCV_BCR_DMAADDR_FMCCODE_HI: usize = 0x167C;
+    pub const RISCV_BCR_DMAADDR_FMCDATA_LO: usize = 0x1680;
+    pub const RISCV_BCR_DMAADDR_FMCDATA_HI: usize = 0x1684;
 
-    /// `RISCV_CPUCTL` status bits.
-    pub const RISCV_CPUCTL_ACTIVE_STAT: u32 = 1 << 7;
+    /// `RISCV_CPUCTL` control & status bits.
+    pub const RISCV_CPUCTL_STARTCPU: u32 = 1 << 0;
     pub const RISCV_CPUCTL_HALTED: u32 = 1 << 4;
+    pub const RISCV_CPUCTL_ACTIVE_STAT: u32 = 1 << 7;
 
     /// `RISCV_BCR_CTRL` bits for selecting RISC-V core and valid boot config.
     pub const RISCV_BCR_CTRL_VALID: u32 = 1 << 0;
     pub const RISCV_BCR_CTRL_CORE_SELECT_RISCV: u32 = 1 << 4;
+
+    /// `RISCV_BCR_DMACFG` bits.
+    pub const RISCV_BCR_DMACFG_TARGET_LOCAL_FB: u32 = 0;
+    pub const RISCV_BCR_DMACFG_TARGET_COHERENT_SYSMEM: u32 = 1;
+    pub const RISCV_BCR_DMACFG_TARGET_NONCOHERENT_SYSMEM: u32 = 2;
+    pub const RISCV_BCR_DMACFG_LOCK: u32 = 1 << 31;
+
+    /// `RISCV_BR_RETCODE` BootROM result field (`[1:0]`): `3` = PASS.
+    pub const RISCV_BR_RETCODE_RESULT_MASK: u32 = 0x3;
+    pub const RISCV_BR_RETCODE_RESULT_PASS: u32 = 0x3;
 
     /// Helper to compute absolute BAR0 offset for a GSP register.
     #[inline]
     pub const fn reg(offset: usize) -> usize {
         NV_PGSP_BASE + offset
     }
+}
+
+/// FSP (Firmware Security Processor) EMEM, Queue, and Boot Complete registers (Hopper/Blackwell).
+pub mod fsp {
+    /// GB20x FSP boot-complete scratch register (`NV_THERM_I2CS_SCRATCH`).
+    /// FSP writes `0x0000_00FF` here once secure boot & devinit complete.
+    pub const NV_THERM_I2CS_SCRATCH: usize = 0x00AD_00BC;
+    pub const FSP_BOOT_COMPLETE_SUCCESS: u32 = 0x0000_00FF;
+
+    /// FSP EMEM control/data channel 0 (`NV_PFSP_EMEMC(0)` / `NV_PFSP_EMEMD(0)`).
+    pub const NV_PFSP_EMEMC_0: usize = 0x008F_2AC0;
+    pub const NV_PFSP_EMEMD_0: usize = 0x008F_2AC4;
+    pub const EMEMC_AINCW: u32 = 1 << 24;
+    pub const EMEMC_AINCR: u32 = 1 << 25;
+
+    /// FSP command queue (CPU -> FSP) channel 0 head/tail.
+    pub const NV_PFSP_QUEUE_HEAD_0: usize = 0x008F_2C00;
+    pub const NV_PFSP_QUEUE_TAIL_0: usize = 0x008F_2C04;
+
+    /// FSP message queue (FSP -> CPU) channel 0 head/tail.
+    pub const NV_PFSP_MSGQ_HEAD_0: usize = 0x008F_2C80;
+    pub const NV_PFSP_MSGQ_TAIL_0: usize = 0x008F_2C84;
 }

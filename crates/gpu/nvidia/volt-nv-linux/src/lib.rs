@@ -7,13 +7,16 @@
 #![no_std]
 
 use core::ffi::c_void;
-use volt_core::{Error, PowerProfile, Result};
+use volt_core::{ByteWriter, Error, PowerProfile, Result};
 use volt_hal::{
     Clock, DmaAddr, DmaAllocator, DmaBuffer, MmioRegion, PlatformHal, PowerDomain, PowerState,
 };
 use volt_nv_gsp::{
-    FmcFirmwareSlices, GSP_FW_WPR_META_REV_1, GSP_FW_WPR_META_REV_2, GspFirmwareSlices,
-    GspFwWprMeta, Radix3Layout, build_radix3_contiguous,
+    FSP_COT_PACKET_SIZE, FmcBootDmaAddrs, FmcFirmwareSlices, FspCotParams, GSP_FW_WPR_META_REV_1,
+    GSP_FW_WPR_META_REV_2, GspArgumentsCached, GspFirmwareSlices, GspFmcBootParams, GspFwWprMeta,
+    GspMsgQueueInitArgs, NvFwBootloader, Radix3Layout, build_radix3_contiguous,
+    build_radix3_scatter, encode_fsp_cot_packet, program_fmc_boot_regs, reset_gsp_engine,
+    send_fsp_emem_packet, start_fmc_and_wait_br, wait_fsp_secure_boot,
 };
 use volt_nv_hw::chipset::{Architecture, decode_vram_size_bytes};
 use volt_nv_hw::regs::{gsp, mmu, pmc};
@@ -294,15 +297,28 @@ pub unsafe extern "C" fn volt_nv_linux_probe(
         (*out).boot42 = boot42;
     }
 
-    let vram_reg_legacy = hal
-        .bar0()
-        .read32(mmu::NV_PFB_PRI_MMU_LOCAL_MEMORY_RANGE_LEGACY)
-        .unwrap_or(0);
-    let vram_reg_bw = hal
-        .bar0()
-        .read32(mmu::NV_PFB_PRI_MMU_LOCAL_MEMORY_RANGE_BLACKWELL)
-        .unwrap_or(0);
-    let gsp_cpuctl = hal.bar0().read32(gsp::reg(gsp::RISCV_CPUCTL)).unwrap_or(0);
+    let mut vram_reg_legacy = 0u32;
+    let mut vram_reg_bw = 0u32;
+    let mut gsp_cpuctl = 0u32;
+    // After PCI FLR or D3cold exit, Blackwell FSP/devinit may briefly return 0xBADFxxxx on MMU/GSP PRI.
+    for _ in 0..100 {
+        vram_reg_legacy = hal
+            .bar0()
+            .read32(mmu::NV_PFB_PRI_MMU_LOCAL_MEMORY_RANGE_LEGACY)
+            .unwrap_or(0);
+        vram_reg_bw = hal
+            .bar0()
+            .read32(mmu::NV_PFB_PRI_MMU_LOCAL_MEMORY_RANGE_BLACKWELL)
+            .unwrap_or(0);
+        gsp_cpuctl = hal.bar0().read32(gsp::reg(gsp::RISCV_CPUCTL)).unwrap_or(0);
+        if (gsp_cpuctl & 0xFFFF_0000) != 0xBADF_0000
+            && (decode_vram_size_bytes(vram_reg_bw) != 0
+                || decode_vram_size_bytes(vram_reg_legacy) != 0)
+        {
+            break;
+        }
+        hal.clock().sleep_us(5_000);
+    }
 
     let dev = match NvDevice::probe(hal, pci_device_id) {
         Ok(d) => d,
@@ -463,6 +479,378 @@ pub unsafe extern "C" fn volt_nv_linux_prep_gsp_fw(
 
     // SAFETY: `out` checked non-null above.
     unsafe { *out = summary };
+    0
+}
+
+/// Zero-copy parsed bootloader (`bootloader-*.bin`) offsets and data pointer returned to C shim.
+#[derive(Debug, Clone, Copy, Default)]
+#[repr(C)]
+pub struct VoltBootloaderInfo {
+    pub desc_version: u32,
+    pub manifest_offset: u32,
+    pub manifest_size: u32,
+    pub monitor_code_offset: u32,
+    pub monitor_code_size: u32,
+    pub monitor_data_offset: u32,
+    pub monitor_data_size: u32,
+    pub data_offset: u32,
+    pub data_size: u32,
+    pub gsp_fwimage_offset: u32,
+    pub gsp_fwimage_size: u32,
+    pub gsp_sig_offset: u32,
+    pub gsp_sig_size: u32,
+    pub fmc_image_offset: u32,
+    pub fmc_image_size: u32,
+}
+
+/// Parses `gsp-*.bin` and `bootloader-*.bin` zero-copy and returns byte offsets/sizes so
+/// the C kbuild shim can DMA-map `.fwimage`, `.fwsignature_gb20x`, and bootloader payloads.
+///
+/// # Safety
+/// All pointers must be valid for their respective lengths.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn volt_nv_linux_parse_fw_layout(
+    ops: *const VoltLinuxHalOps,
+    pci_device_id: u16,
+    gsp_fw: *const u8,
+    gsp_fw_len: usize,
+    bl_fw: *const u8,
+    bl_fw_len: usize,
+    fmc_fw: *const u8,
+    fmc_fw_len: usize,
+    out: *mut VoltBootloaderInfo,
+) -> i32 {
+    if ops.is_null() || gsp_fw.is_null() || bl_fw.is_null() || fmc_fw.is_null() || out.is_null() {
+        return -22; // -EINVAL
+    }
+    // SAFETY: Non-null checked above.
+    let ops_val = unsafe { *ops };
+    let gsp_bytes = unsafe { core::slice::from_raw_parts(gsp_fw, gsp_fw_len) };
+    let bl_bytes = unsafe { core::slice::from_raw_parts(bl_fw, bl_fw_len) };
+    let fmc_bytes = unsafe { core::slice::from_raw_parts(fmc_fw, fmc_fw_len) };
+
+    let hal = LinuxHal::new(ops_val);
+    let dev = match NvDevice::probe(hal, pci_device_id) {
+        Ok(d) => d,
+        Err(_) => return -19,
+    };
+    let gsp_slices = match GspFirmwareSlices::parse(gsp_bytes, dev.chipset()) {
+        Ok(s) => s,
+        Err(_) => return -22,
+    };
+    let bl = match NvFwBootloader::parse(bl_bytes) {
+        Ok(b) => b,
+        Err(_) => return -22,
+    };
+    let fmc = match FmcFirmwareSlices::parse(fmc_bytes) {
+        Ok(f) => f,
+        Err(_) => return -22,
+    };
+
+    let base_gsp = gsp_bytes.as_ptr() as usize;
+    let base_bl = bl_bytes.as_ptr() as usize;
+    let base_fmc = fmc_bytes.as_ptr() as usize;
+    let info = VoltBootloaderInfo {
+        desc_version: bl.desc_version,
+        manifest_offset: bl.manifest_offset,
+        manifest_size: bl.manifest_size,
+        monitor_code_offset: bl.monitor_code_offset,
+        monitor_code_size: bl.monitor_code_size,
+        monitor_data_offset: bl.monitor_data_offset,
+        monitor_data_size: bl.monitor_data_size,
+        data_offset: (bl.data.as_ptr() as usize - base_bl) as u32,
+        data_size: bl.data.len() as u32,
+        gsp_fwimage_offset: (gsp_slices.fwimage.as_ptr() as usize - base_gsp) as u32,
+        gsp_fwimage_size: gsp_slices.fwimage.len() as u32,
+        gsp_sig_offset: (gsp_slices.signature.as_ptr() as usize - base_gsp) as u32,
+        gsp_sig_size: gsp_slices.signature.len() as u32,
+        fmc_image_offset: (fmc.image.as_ptr() as usize - base_fmc) as u32,
+        fmc_image_size: fmc.image.len() as u32,
+    };
+    // SAFETY: `out` checked non-null above.
+    unsafe { *out = info };
+    0
+}
+
+/// Result of Blackwell FSP Chain-of-Trust (CoT) handoff.
+#[derive(Debug, Clone, Copy, Default)]
+#[repr(C)]
+pub struct VoltFspCotResult {
+    pub fsp_boot_scratch: u32,
+    pub task_id: u32,
+    pub cmd_nvdm_type: u32,
+    pub error_code: u32,
+    pub post_gsp_cpuctl: u32,
+}
+
+/// Sends the Blackwell FSP Chain-of-Trust (CoT v2) NVDM packet over FSP EMEM channel 0.
+///
+/// # Safety
+/// All non-null pointers must be valid for their respective lengths.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn volt_nv_linux_fsp_cot_boot(
+    ops: *const VoltLinuxHalOps,
+    fmc_fw: *const u8,
+    fmc_fw_len: usize,
+    fmc_image_dma: u64,
+    fmc_params_dma: u64,
+    out: *mut VoltFspCotResult,
+) -> i32 {
+    if ops.is_null() || fmc_fw.is_null() || out.is_null() {
+        return -22; // -EINVAL
+    }
+
+    // SAFETY: Checked non-null above.
+    let ops_val = unsafe { *ops };
+    let fmc_bytes = unsafe { core::slice::from_raw_parts(fmc_fw, fmc_fw_len) };
+    let hal = LinuxHal::new(ops_val);
+
+    let fmc = match FmcFirmwareSlices::parse(fmc_bytes) {
+        Ok(f) => f,
+        Err(_) => return -22,
+    };
+
+    let mut res = VoltFspCotResult::default();
+    let scratch = match wait_fsp_secure_boot(hal.bar0(), hal.clock(), 2_000_000) {
+        Ok(v) => v,
+        Err(_) => {
+            res.fsp_boot_scratch = hal
+                .bar0()
+                .read32(volt_nv_hw::regs::fsp::NV_THERM_I2CS_SCRATCH)
+                .unwrap_or(0);
+            unsafe { *out = res };
+            return -110; // -ETIMEDOUT
+        }
+    };
+    res.fsp_boot_scratch = scratch;
+
+    let cot_params = FspCotParams {
+        version: 2,
+        gsp_fmc_sysmem_offset: fmc_image_dma,
+        frts_vidmem_offset: 0x12_0000,
+        frts_vidmem_size: 0x10_0000,
+        hash384: fmc.hash,
+        public_key: fmc.publickey,
+        signature: fmc.signature,
+        gsp_boot_args_sysmem_offset: fmc_params_dma,
+    };
+
+    let mut pkt = [0u8; FSP_COT_PACKET_SIZE];
+    if encode_fsp_cot_packet(&cot_params, &mut pkt).is_err() {
+        return -22;
+    }
+
+    let send_res = send_fsp_emem_packet(hal.bar0(), hal.clock(), &pkt, 1_000_000);
+    if let Ok(resp) = send_res {
+        res.task_id = resp.task_id;
+        res.cmd_nvdm_type = resp.command_nvdm_type;
+        res.error_code = resp.error_code;
+        if resp.error_code == 0 {
+            // Wait up to 500 ms for FSP to lift the PRI fence on NV_PGSP and start GSP-RM.
+            for _ in 0..100 {
+                let cpuctl = hal.bar0().read32(gsp::reg(gsp::RISCV_CPUCTL)).unwrap_or(0);
+                if (cpuctl & 0xFFFF_0000) != 0xBADF_0000 {
+                    res.post_gsp_cpuctl = cpuctl;
+                    break;
+                }
+                hal.clock().sleep_us(5_000);
+            }
+        }
+    }
+    if res.post_gsp_cpuctl == 0 {
+        res.post_gsp_cpuctl = hal.bar0().read32(gsp::reg(gsp::RISCV_CPUCTL)).unwrap_or(0);
+    }
+    // SAFETY: `out` checked non-null above.
+    unsafe { *out = res };
+
+    match send_res {
+        Ok(_) => 0,
+        Err(Error::TimedOut) => -110,
+        Err(_) => -5,
+    }
+}
+
+/// Builds a 3-level Radix-3 page table from a scatter-gather array of 4 KiB DMA page addresses.
+///
+/// # Safety
+/// `table_cpu` must be valid for `table_bytes`, and `page_dmas` for `num_pages` entries.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn volt_nv_linux_build_radix3_sg(
+    table_cpu: *mut u8,
+    table_bytes: usize,
+    table_dma: u64,
+    page_dmas: *const u64,
+    num_pages: usize,
+) -> i32 {
+    if table_cpu.is_null() || page_dmas.is_null() || num_pages == 0 {
+        return -22;
+    }
+    // SAFETY: Non-null checked above; caller guarantees valid slices.
+    let table_slice = unsafe { core::slice::from_raw_parts_mut(table_cpu, table_bytes) };
+    let pages = unsafe { core::slice::from_raw_parts(page_dmas, num_pages) };
+    match build_radix3_scatter(table_slice, table_dma, pages) {
+        Ok(_) => 0,
+        Err(_) => -22,
+    }
+}
+
+/// Result of programming the Hopper/Blackwell FMC BootROM registers and (optionally)
+/// launching `RISCV_CPUCTL_STARTCPU`.
+#[derive(Debug, Clone, Copy, Default)]
+#[repr(C)]
+pub struct VoltFmcBootResult {
+    pub br_retcode: u32,
+    pub mailbox0: u32,
+    pub mailbox1: u32,
+    pub riscv_cpuctl: u32,
+}
+
+/// Encodes `GspFwWprMeta`, `GspArgumentsCached`, and `GspFmcBootParams` into caller-provided
+/// 256-byte-aligned coherent DMA buffers, programs `FALCON_MAILBOX0/1` and
+/// `NV_PRISCV_RISCV_BCR_*` registers, and if `trigger_start != 0`, triggers
+/// `RISCV_CPUCTL_STARTCPU` and polls `RISCV_BR_RETCODE`.
+///
+/// # Safety
+/// All non-null pointers must be valid for their respective buffer sizes.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn volt_nv_linux_boot_fmc(
+    ops: *const VoltLinuxHalOps,
+    vram_bytes: u64,
+    bl_info: *const VoltBootloaderInfo,
+    radix3_dma: u64,
+    bl_dma: u64,
+    sig_dma: u64,
+    wpr_meta_cpu: *mut u8,
+    wpr_meta_dma: u64,
+    boot_args_cpu: *mut u8,
+    boot_args_dma: u64,
+    fmc_params_cpu: *mut u8,
+    fmc_params_dma: u64,
+    cmdq_dma: u64,
+    trigger_start: u8,
+    out: *mut VoltFmcBootResult,
+) -> i32 {
+    if ops.is_null()
+        || bl_info.is_null()
+        || wpr_meta_cpu.is_null()
+        || boot_args_cpu.is_null()
+        || fmc_params_cpu.is_null()
+        || out.is_null()
+    {
+        return -22; // -EINVAL
+    }
+
+    // SAFETY: Checked non-null above.
+    let ops_val = unsafe { *ops };
+    let bl = unsafe { *bl_info };
+    let hal = LinuxHal::new(ops_val);
+
+    let mut wpr_meta = match GspFwWprMeta::compute_layout(
+        vram_bytes,
+        u64::from(bl.gsp_fwimage_size),
+        u64::from(bl.data_size),
+        GSP_FW_WPR_META_REV_2,
+    ) {
+        Ok(m) => m,
+        Err(_) => return -12, // -ENOMEM
+    };
+    wpr_meta.sysmem_addr_of_radix3_elf = radix3_dma;
+    wpr_meta.sysmem_addr_of_bootloader = bl_dma;
+    wpr_meta.bootloader_code_offset = u64::from(bl.monitor_code_offset);
+    wpr_meta.bootloader_data_offset = u64::from(bl.monitor_data_offset);
+    wpr_meta.bootloader_manifest_offset = u64::from(bl.manifest_offset);
+    wpr_meta.sysmem_addr_of_signature = sig_dma;
+    wpr_meta.size_of_signature = u64::from(bl.gsp_sig_size);
+
+    // SAFETY: Caller provides at least `GspFwWprMeta::SIZE` (224) bytes.
+    let wpr_slice = unsafe { core::slice::from_raw_parts_mut(wpr_meta_cpu, GspFwWprMeta::SIZE) };
+    if wpr_meta.encode(&mut ByteWriter::new(wpr_slice)).is_err() {
+        return -22;
+    }
+
+    let gsp_args = GspArgumentsCached {
+        message_queue_init_arguments: GspMsgQueueInitArgs {
+            shared_mem_phys_addr: cmdq_dma,
+            page_table_entry_count: 64,
+            cmd_queue_offset: 0,
+            stat_queue_offset: 0x4_0000,
+        },
+        b_dmem_stack: 0,
+        _pad: [0; 3],
+    };
+    // SAFETY: Caller provides at least `GspArgumentsCached::SIZE` (24) bytes.
+    let args_slice =
+        unsafe { core::slice::from_raw_parts_mut(boot_args_cpu, GspArgumentsCached::SIZE) };
+    if gsp_args.encode(&mut ByteWriter::new(args_slice)).is_err() {
+        return -22;
+    }
+
+    let fmc_params =
+        GspFmcBootParams::new_cold_boot(wpr_meta_dma, GspFwWprMeta::SIZE as u32, boot_args_dma);
+    // SAFETY: Caller provides at least `GspFmcBootParams::SIZE` (256) bytes.
+    let fmc_slice =
+        unsafe { core::slice::from_raw_parts_mut(fmc_params_cpu, GspFmcBootParams::SIZE) };
+    if fmc_params.encode(&mut ByteWriter::new(fmc_slice)).is_err() {
+        return -22;
+    }
+
+    let mut res = VoltFmcBootResult::default();
+    if trigger_start != 0 {
+        if let Err(e) = reset_gsp_engine(hal.bar0(), hal.clock(), 100_000) {
+            res.br_retcode = hal
+                .bar0()
+                .read32(gsp::reg(gsp::RISCV_BR_RETCODE))
+                .unwrap_or(0);
+            res.mailbox0 = hal.bar0().read32(gsp::reg(gsp::FALCON_ENGINE)).unwrap_or(0);
+            res.mailbox1 = hal
+                .bar0()
+                .read32(gsp::reg(gsp::FALCON_MAILBOX0))
+                .unwrap_or(0);
+            res.riscv_cpuctl = hal.bar0().read32(gsp::reg(gsp::RISCV_CPUCTL)).unwrap_or(0);
+            // SAFETY: `out` checked non-null above.
+            unsafe { *out = res };
+            return match e {
+                Error::TimedOut => -110,
+                _ => -5,
+            };
+        }
+        let addrs = FmcBootDmaAddrs {
+            fmc_code_dma: bl_dma + u64::from(bl.monitor_code_offset),
+            fmc_data_dma: bl_dma + u64::from(bl.monitor_data_offset),
+            manifest_dma: bl_dma + u64::from(bl.manifest_offset),
+            boot_params_dma: fmc_params_dma,
+        };
+        if program_fmc_boot_regs(hal.bar0(), &addrs).is_err() {
+            return -5; // -EIO
+        }
+        let boot_res = start_fmc_and_wait_br(hal.bar0(), hal.clock(), 500_000);
+        res.br_retcode = hal
+            .bar0()
+            .read32(gsp::reg(gsp::RISCV_BR_RETCODE))
+            .unwrap_or(0);
+        res.mailbox0 = hal
+            .bar0()
+            .read32(gsp::reg(gsp::FALCON_MAILBOX0))
+            .unwrap_or(0);
+        res.mailbox1 = hal
+            .bar0()
+            .read32(gsp::reg(gsp::FALCON_MAILBOX1))
+            .unwrap_or(0);
+        res.riscv_cpuctl = hal.bar0().read32(gsp::reg(gsp::RISCV_CPUCTL)).unwrap_or(0);
+        // SAFETY: `out` checked non-null above.
+        unsafe { *out = res };
+        return match boot_res {
+            Ok(_) => 0,
+            Err(Error::TimedOut) => -110, // -ETIMEDOUT
+            Err(_) => -5,                 // -EIO
+        };
+    }
+
+    res.riscv_cpuctl = hal.bar0().read32(gsp::reg(gsp::RISCV_CPUCTL)).unwrap_or(0);
+    // SAFETY: `out` checked non-null above.
+    unsafe { *out = res };
     0
 }
 

@@ -170,6 +170,62 @@ impl<'a> FmcFirmwareSlices<'a> {
     }
 }
 
+/// Zero-copy parsed Hopper/Blackwell `bootloader-*.bin` (`nvfw_bin_hdr_v1` + `RM_RISCV_UCODE_DESC`).
+#[derive(Debug, Clone, Copy)]
+pub struct NvFwBootloader<'a> {
+    pub desc_version: u32,
+    pub manifest_offset: u32,
+    pub manifest_size: u32,
+    pub monitor_code_offset: u32,
+    pub monitor_code_size: u32,
+    pub monitor_data_offset: u32,
+    pub monitor_data_size: u32,
+    /// Raw FMC payload blob starting at `nvfw_bin_hdr_v1.data_offset`.
+    pub data: &'a [u8],
+}
+
+impl<'a> NvFwBootloader<'a> {
+    /// Parses `bootloader-*.bin` (`nvfw_bin_hdr_v1` + `RM_RISCV_UCODE_DESC`) without copying.
+    pub fn parse(bytes: &'a [u8]) -> Result<Self> {
+        if bytes.len() < 24 {
+            return Err(Error::UnexpectedEof);
+        }
+        let vendor_id = read_u32_at(bytes, 0)?;
+        let hdr_ver = read_u32_at(bytes, 4)?;
+        if vendor_id != 0x10DE || hdr_ver != 1 {
+            return Err(Error::InvalidEncoding);
+        }
+        let header_offset = read_u32_at(bytes, 12)? as usize;
+        let data_offset = read_u32_at(bytes, 16)? as usize;
+        let data_size = read_u32_at(bytes, 20)? as usize;
+
+        let desc = slice_checked(bytes, header_offset, 64)?;
+        let desc_version = read_u32_at(desc, 0)?;
+        // RM_RISCV_UCODE_DESC (v3/v5):
+        // +0x20: manifestOffset, +0x24: manifestSize
+        // +0x28: monitorCodeOffset, +0x2C: monitorCodeSize
+        // +0x30: monitorDataOffset, +0x34: monitorDataSize
+        let manifest_offset = read_u32_at(desc, 0x20)?;
+        let manifest_size = read_u32_at(desc, 0x24)?;
+        let monitor_code_offset = read_u32_at(desc, 0x28)?;
+        let monitor_code_size = read_u32_at(desc, 0x2C)?;
+        let monitor_data_offset = read_u32_at(desc, 0x30)?;
+        let monitor_data_size = read_u32_at(desc, 0x34)?;
+
+        let data = slice_checked(bytes, data_offset, data_size)?;
+        Ok(Self {
+            desc_version,
+            manifest_offset,
+            manifest_size,
+            monitor_code_offset,
+            monitor_code_size,
+            monitor_data_offset,
+            monitor_data_size,
+            data,
+        })
+    }
+}
+
 #[inline]
 fn slice_checked(buf: &[u8], offset: usize, len: usize) -> Result<&[u8]> {
     let end = offset.checked_add(len).ok_or(Error::UnexpectedEof)?;
