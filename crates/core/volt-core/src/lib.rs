@@ -213,7 +213,10 @@ impl<'a> ByteWriter<'a> {
 
     #[inline]
     pub fn write_bytes(&mut self, data: &[u8]) -> Result<()> {
-        let end = self.pos.checked_add(data.len()).ok_or(Error::BufferTooSmall)?;
+        let end = self
+            .pos
+            .checked_add(data.len())
+            .ok_or(Error::BufferTooSmall)?;
         if end > self.buf.len() {
             return Err(Error::BufferTooSmall);
         }

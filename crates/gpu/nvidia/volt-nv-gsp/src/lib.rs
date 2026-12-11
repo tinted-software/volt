@@ -87,7 +87,9 @@ impl GspController {
         timeout_us: u64,
     ) -> Result<()> {
         self.state = GspState::RiscvBooting;
-        let deadline_ns = clock.now_ns().saturating_add(timeout_us.saturating_mul(1_000));
+        let deadline_ns = clock
+            .now_ns()
+            .saturating_add(timeout_us.saturating_mul(1_000));
         let mut backoff_us = 10u32;
 
         loop {

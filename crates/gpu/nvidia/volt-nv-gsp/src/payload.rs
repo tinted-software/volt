@@ -162,7 +162,9 @@ pub fn encode_registry_table(
         match entry.value {
             RegistryValue::Dword(_) => {}
             RegistryValue::Binary(b) => {
-                total_size = total_size.checked_add(b.len()).ok_or(Error::BufferTooSmall)?;
+                total_size = total_size
+                    .checked_add(b.len())
+                    .ok_or(Error::BufferTooSmall)?;
             }
             RegistryValue::String(s) => {
                 total_size = total_size
@@ -395,7 +397,10 @@ mod tests {
         };
         let mut abuf = [0u8; RmAllocHeader::SIZE];
         alloc.encode(&mut ByteWriter::new(&mut abuf)).unwrap();
-        assert_eq!(RmAllocHeader::decode(&mut ByteView::new(&abuf)).unwrap(), alloc);
+        assert_eq!(
+            RmAllocHeader::decode(&mut ByteView::new(&abuf)).unwrap(),
+            alloc
+        );
 
         let ctrl = RmControlHeader {
             h_client: 0xC1D0_0001,
@@ -407,7 +412,10 @@ mod tests {
         };
         let mut cbuf = [0u8; RmControlHeader::SIZE];
         ctrl.encode(&mut ByteWriter::new(&mut cbuf)).unwrap();
-        assert_eq!(RmControlHeader::decode(&mut ByteView::new(&cbuf)).unwrap(), ctrl);
+        assert_eq!(
+            RmControlHeader::decode(&mut ByteView::new(&cbuf)).unwrap(),
+            ctrl
+        );
 
         let free = RmFreeParams {
             h_root: 0xC1D0_0001,
@@ -417,6 +425,9 @@ mod tests {
         };
         let mut fbuf = [0u8; RmFreeParams::SIZE];
         free.encode(&mut ByteWriter::new(&mut fbuf)).unwrap();
-        assert_eq!(RmFreeParams::decode(&mut ByteView::new(&fbuf)).unwrap(), free);
+        assert_eq!(
+            RmFreeParams::decode(&mut ByteView::new(&fbuf)).unwrap(),
+            free
+        );
     }
 }

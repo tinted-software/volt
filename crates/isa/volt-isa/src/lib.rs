@@ -11,7 +11,10 @@ pub enum Arch {
     AArch64,
     RiscV64,
     /// NVIDIA SASS (Streaming ASSembler) for Turing/Ampere/Ada/Blackwell SM generations.
-    NvidiaSass { sm_major: u8, sm_minor: u8 },
+    NvidiaSass {
+        sm_major: u8,
+        sm_minor: u8,
+    },
 }
 
 /// Zero-copy instruction decoder over a borrowed byte stream.

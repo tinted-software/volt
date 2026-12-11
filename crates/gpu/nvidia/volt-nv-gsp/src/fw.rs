@@ -45,7 +45,11 @@ fn find_elf32_section<'a>(elf: &'a [u8], target_name: &str) -> Result<&'a [u8]> 
     }
 
     let shstr_hdr = e_shoff
-        .checked_add(e_shstrndx.checked_mul(e_shentsize).ok_or(Error::InvalidEncoding)?)
+        .checked_add(
+            e_shstrndx
+                .checked_mul(e_shentsize)
+                .ok_or(Error::InvalidEncoding)?,
+        )
         .ok_or(Error::InvalidEncoding)?;
     let shstr_off = read_u32_at(elf, shstr_hdr + 16)? as usize;
     let shstr_size = read_u32_at(elf, shstr_hdr + 20)? as usize;
@@ -80,7 +84,11 @@ fn find_elf64_section<'a>(elf: &'a [u8], target_name: &str) -> Result<&'a [u8]> 
     }
 
     let shstr_hdr = e_shoff
-        .checked_add(e_shstrndx.checked_mul(e_shentsize).ok_or(Error::InvalidEncoding)?)
+        .checked_add(
+            e_shstrndx
+                .checked_mul(e_shentsize)
+                .ok_or(Error::InvalidEncoding)?,
+        )
         .ok_or(Error::InvalidEncoding)?;
     let shstr_off = read_u64_at(elf, shstr_hdr + 24)? as usize;
     let shstr_size = read_u64_at(elf, shstr_hdr + 32)? as usize;

@@ -8,7 +8,9 @@
 
 use core::ffi::c_void;
 use volt_core::{Error, PowerProfile, Result};
-use volt_hal::{Clock, DmaAddr, DmaAllocator, DmaBuffer, MmioRegion, PlatformHal, PowerDomain, PowerState};
+use volt_hal::{
+    Clock, DmaAddr, DmaAllocator, DmaBuffer, MmioRegion, PlatformHal, PowerDomain, PowerState,
+};
 use volt_nv_gsp::{
     FmcFirmwareSlices, GSP_FW_WPR_META_REV_1, GSP_FW_WPR_META_REV_2, GspFirmwareSlices,
     GspFwWprMeta, Radix3Layout, build_radix3_contiguous,
@@ -34,8 +36,9 @@ pub struct VoltLinuxHalOps {
     pub sleep_us: Option<unsafe extern "C" fn(ctx: *mut c_void, us: u32)>,
     pub dma_alloc_coherent:
         Option<unsafe extern "C" fn(ctx: *mut c_void, size: usize, out_dma: *mut u64) -> *mut u8>,
-    pub dma_free_coherent:
-        Option<unsafe extern "C" fn(ctx: *mut c_void, size: usize, cpu_ptr: *mut u8, dma_addr: u64)>,
+    pub dma_free_coherent: Option<
+        unsafe extern "C" fn(ctx: *mut c_void, size: usize, cpu_ptr: *mut u8, dma_addr: u64),
+    >,
 }
 
 /// Summary of zero-copy parsed GSP/FMC firmware images and Radix-3 DMA setup.
@@ -88,7 +91,10 @@ impl MmioRegion for LinuxMmio {
     }
 
     fn read32(&self, offset: usize) -> Result<u32> {
-        if offset.checked_add(4).is_none_or(|end| end > self.ops.bar0_len) {
+        if offset
+            .checked_add(4)
+            .is_none_or(|end| end > self.ops.bar0_len)
+        {
             return Err(Error::UnexpectedEof);
         }
         let f = self.ops.bar0_read32.ok_or(Error::Unsupported)?;
@@ -97,7 +103,10 @@ impl MmioRegion for LinuxMmio {
     }
 
     fn write32(&self, offset: usize, value: u32) -> Result<()> {
-        if offset.checked_add(4).is_none_or(|end| end > self.ops.bar0_len) {
+        if offset
+            .checked_add(4)
+            .is_none_or(|end| end > self.ops.bar0_len)
+        {
             return Err(Error::UnexpectedEof);
         }
         let f = self.ops.bar0_write32.ok_or(Error::Unsupported)?;
@@ -293,10 +302,7 @@ pub unsafe extern "C" fn volt_nv_linux_probe(
         .bar0()
         .read32(mmu::NV_PFB_PRI_MMU_LOCAL_MEMORY_RANGE_BLACKWELL)
         .unwrap_or(0);
-    let gsp_cpuctl = hal
-        .bar0()
-        .read32(gsp::reg(gsp::RISCV_CPUCTL))
-        .unwrap_or(0);
+    let gsp_cpuctl = hal.bar0().read32(gsp::reg(gsp::RISCV_CPUCTL)).unwrap_or(0);
 
     let dev = match NvDevice::probe(hal, pci_device_id) {
         Ok(d) => d,

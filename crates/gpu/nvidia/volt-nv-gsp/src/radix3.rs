@@ -133,8 +133,8 @@ mod tests {
         let table_dma = 0x1_0000_0000u64;
         let data_dma = 0x2_0000_0000u64;
 
-        let layout = build_radix3_contiguous(&mut table, table_dma, data_dma, 3 * GSP_PAGE_SIZE)
-            .unwrap();
+        let layout =
+            build_radix3_contiguous(&mut table, table_dma, data_dma, 3 * GSP_PAGE_SIZE).unwrap();
         assert_eq!(layout.total_table_pages, 3);
 
         // L0[0] -> L1 page DMA address

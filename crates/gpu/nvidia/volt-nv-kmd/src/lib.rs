@@ -283,12 +283,18 @@ mod tests {
             .send_gsp_rpc(&mut cmdq, RpcFunction::GspSetSystemInfo, &[1, 2, 3, 4])
             .unwrap();
         assert_eq!(seq, 1);
-        assert_eq!(dev.hal.bar0().read32(gsp::reg(gsp::QUEUE_HEAD_0)).unwrap(), 1);
+        assert_eq!(
+            dev.hal.bar0().read32(gsp::reg(gsp::QUEUE_HEAD_0)).unwrap(),
+            1
+        );
 
         // Simulated GSP firmware posts GSP_INIT_DONE on msgq.
         msgq.push_rpc(RpcFunction::GspInitDone, 0, &[]).unwrap();
         let mut rx_buf = [0u8; 64];
-        let (hdr, len) = dev.poll_gsp_message(&mut msgq, &mut rx_buf).unwrap().unwrap();
+        let (hdr, len) = dev
+            .poll_gsp_message(&mut msgq, &mut rx_buf)
+            .unwrap()
+            .unwrap();
         assert_eq!(hdr.rpc_function, RpcFunction::GspInitDone as u32);
         assert_eq!(len, 0);
         assert_eq!(dev.gsp_state(), GspState::Ready);

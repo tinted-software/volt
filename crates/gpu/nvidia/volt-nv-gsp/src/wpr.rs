@@ -72,14 +72,44 @@ impl GspFwWprMeta {
         let vga_workspace_size = 0x2_0000u64;
         let non_wpr_heap_size = 0x10_0000u64;
 
-        let vga_workspace_offset = align_down(fb_size.checked_sub(vga_workspace_size).ok_or(Error::OutOfMemory)?, WPR2_ALIGN);
-        let frts_offset = align_down(vga_workspace_offset.checked_sub(FRTS_SIZE).ok_or(Error::OutOfMemory)?, WPR2_ALIGN);
-        let boot_bin_offset = align_down(frts_offset.checked_sub(bootloader_size).ok_or(Error::OutOfMemory)?, WPR2_ALIGN);
-        let gsp_fw_offset = align_down(boot_bin_offset.checked_sub(elf_size).ok_or(Error::OutOfMemory)?, WPR2_ALIGN);
-        let gsp_fw_heap_offset = align_down(gsp_fw_offset.checked_sub(GSP_FW_HEAP_SIZE).ok_or(Error::OutOfMemory)?, WPR2_ALIGN);
+        let vga_workspace_offset = align_down(
+            fb_size
+                .checked_sub(vga_workspace_size)
+                .ok_or(Error::OutOfMemory)?,
+            WPR2_ALIGN,
+        );
+        let frts_offset = align_down(
+            vga_workspace_offset
+                .checked_sub(FRTS_SIZE)
+                .ok_or(Error::OutOfMemory)?,
+            WPR2_ALIGN,
+        );
+        let boot_bin_offset = align_down(
+            frts_offset
+                .checked_sub(bootloader_size)
+                .ok_or(Error::OutOfMemory)?,
+            WPR2_ALIGN,
+        );
+        let gsp_fw_offset = align_down(
+            boot_bin_offset
+                .checked_sub(elf_size)
+                .ok_or(Error::OutOfMemory)?,
+            WPR2_ALIGN,
+        );
+        let gsp_fw_heap_offset = align_down(
+            gsp_fw_offset
+                .checked_sub(GSP_FW_HEAP_SIZE)
+                .ok_or(Error::OutOfMemory)?,
+            WPR2_ALIGN,
+        );
         let gsp_fw_wpr_start = gsp_fw_heap_offset;
         let gsp_fw_wpr_end = align_down(vga_workspace_offset, WPR2_ALIGN);
-        let non_wpr_heap_offset = align_down(gsp_fw_wpr_start.checked_sub(non_wpr_heap_size).ok_or(Error::OutOfMemory)?, WPR2_ALIGN);
+        let non_wpr_heap_offset = align_down(
+            gsp_fw_wpr_start
+                .checked_sub(non_wpr_heap_size)
+                .ok_or(Error::OutOfMemory)?,
+            WPR2_ALIGN,
+        );
 
         Ok(Self {
             magic: GSP_FW_WPR_META_MAGIC,

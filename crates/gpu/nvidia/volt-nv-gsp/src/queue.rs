@@ -264,7 +264,11 @@ impl<'a> GspRingQueue<'a> {
             return Err(Error::BufferTooSmall);
         }
 
-        self.read_wrapped(start_page, &mut byte_cursor, &mut payload_out[..payload_len]);
+        self.read_wrapped(
+            start_page,
+            &mut byte_cursor,
+            &mut payload_out[..payload_len],
+        );
 
         // Verify XOR checksum (clearing the stored checksum field during calculation).
         let mut elem_check = elem_buf;
