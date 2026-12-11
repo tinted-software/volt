@@ -1,0 +1,19 @@
+[package]
+name = "volt-gpu"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Vendor-agnostic no_std GPU driver abstractions (NVIDIA, AMD, VirtIO) for KMD and UMD"
+
+[features]
+default = []
+alloc = ["volt-core/alloc", "volt-hal/alloc"]
+std = ["alloc", "volt-core/std", "volt-hal/std"]
+
+[dependencies]
+volt-core = { workspace = true }
+volt-hal = { workspace = true }
+
+[lints]
+workspace = true

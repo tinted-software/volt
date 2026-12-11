@@ -1,0 +1,21 @@
+[package]
+name = "volt-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Volt developer CLI: disassembler, shader compiler, emulator runner, and driver diagnostics"
+
+[dependencies]
+volt-core = { workspace = true, features = ["std"] }
+volt-isa = { workspace = true, features = ["std"] }
+volt-isa-x86 = { workspace = true, features = ["std"] }
+volt-isa-arm64 = { workspace = true, features = ["std"] }
+volt-isa-riscv = { workspace = true, features = ["std"] }
+volt-isa-sass = { workspace = true, features = ["std"] }
+volt-shader = { workspace = true, features = ["std"] }
+volt-emu = { workspace = true, features = ["std"] }
+volt-emu-user = { workspace = true, features = ["std"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,18 @@
+[package]
+name = "volt-hal"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "OS-agnostic Hardware Abstraction Layer traits for Linux kbuild, OSDev kernels, and emulation"
+
+[features]
+default = []
+alloc = ["volt-core/alloc"]
+std = ["alloc", "volt-core/std"]
+
+[dependencies]
+volt-core = { workspace = true }
+
+[lints]
+workspace = true

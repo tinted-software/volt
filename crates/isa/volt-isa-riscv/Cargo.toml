@@ -1,0 +1,19 @@
+[package]
+name = "volt-isa-riscv"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Zero-copy RISC-V (RV64GC+) decoder, encoder, and lifter"
+
+[features]
+default = []
+alloc = ["volt-core/alloc", "volt-isa/alloc"]
+std = ["alloc", "volt-core/std", "volt-isa/std"]
+
+[dependencies]
+volt-core = { workspace = true }
+volt-isa = { workspace = true }
+
+[lints]
+workspace = true

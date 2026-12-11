@@ -1,0 +1,15 @@
+[package]
+name = "volt-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Zero-copy no_std primitives, byte views, typed handles, and power/perf hints"
+
+[features]
+default = []
+alloc = []
+std = ["alloc"]
+
+[lints]
+workspace = true

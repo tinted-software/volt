@@ -1,0 +1,26 @@
+[package]
+name = "volt-shader"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Zero-copy SPIR-V/shader frontend and graphics/compute pipeline lowering to NVIDIA SASS"
+
+[features]
+default = []
+alloc = [
+    "volt-core/alloc",
+    "volt-ir/alloc",
+    "volt-opt/alloc",
+    "volt-codegen/alloc",
+]
+std = ["alloc", "volt-core/std"]
+
+[dependencies]
+volt-core = { workspace = true }
+volt-ir = { workspace = true }
+volt-opt = { workspace = true }
+volt-codegen = { workspace = true }
+
+[lints]
+workspace = true

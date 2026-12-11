@@ -1,0 +1,34 @@
+[package]
+name = "volt-codegen"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "CPU (x86_64, AArch64, RISC-V) and GPU (NVIDIA SASS) instruction selection, RA, and emission"
+
+[features]
+default = []
+alloc = [
+    "volt-core/alloc",
+    "volt-ir/alloc",
+    "volt-opt/alloc",
+    "volt-isa/alloc",
+    "volt-isa-x86/alloc",
+    "volt-isa-arm64/alloc",
+    "volt-isa-riscv/alloc",
+    "volt-isa-sass/alloc",
+]
+std = ["alloc", "volt-core/std"]
+
+[dependencies]
+volt-core = { workspace = true }
+volt-ir = { workspace = true }
+volt-opt = { workspace = true }
+volt-isa = { workspace = true }
+volt-isa-x86 = { workspace = true }
+volt-isa-arm64 = { workspace = true }
+volt-isa-riscv = { workspace = true }
+volt-isa-sass = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,0 +1,18 @@
+[package]
+name = "volt-ir"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Unified no_std SSA/CFG IR for CPU and GPU/SIMT compilation and binary lifting"
+
+[features]
+default = []
+alloc = ["volt-core/alloc"]
+std = ["alloc", "volt-core/std"]
+
+[dependencies]
+volt-core = { workspace = true }
+
+[lints]
+workspace = true

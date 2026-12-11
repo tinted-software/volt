@@ -1,0 +1,23 @@
+[package]
+name = "volt-nv-linux"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Linux kernel module (kbuild / Rust-for-Linux) adapter for volt-nv-kmd"
+
+[features]
+default = []
+# Enabled when building the Linux kernel module (`volt_nv.ko`) via kbuild.
+kbuild = []
+
+[dependencies]
+volt-core = { workspace = true }
+volt-hal = { workspace = true }
+volt-gpu = { workspace = true }
+volt-nv-hw = { workspace = true }
+volt-nv-gsp = { workspace = true }
+volt-nv-kmd = { workspace = true }
+
+[lints]
+workspace = true

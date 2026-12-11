@@ -1,0 +1,20 @@
+[package]
+name = "volt-nv-gsp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "no_std zero-copy NVIDIA GSP-RM firmware boot, RPC queue transport, and power state machine"
+
+[features]
+default = []
+alloc = ["volt-core/alloc", "volt-hal/alloc", "volt-nv-hw/alloc"]
+std = ["alloc", "volt-core/std"]
+
+[dependencies]
+volt-core = { workspace = true }
+volt-hal = { workspace = true }
+volt-nv-hw = { workspace = true }
+
+[lints]
+workspace = true

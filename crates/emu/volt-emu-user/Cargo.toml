@@ -1,0 +1,20 @@
+[package]
+name = "volt-emu-user"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "User-mode binary emulation (ELF loader, syscall translation, guest process runtime)"
+
+[features]
+default = []
+alloc = ["volt-core/alloc", "volt-emu/alloc"]
+std = ["alloc", "volt-core/std", "volt-emu/std"]
+
+[dependencies]
+volt-core = { workspace = true }
+volt-emu = { workspace = true }
+volt-isa = { workspace = true }
+
+[lints]
+workspace = true

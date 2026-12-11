@@ -1,0 +1,18 @@
+[package]
+name = "volt-nv-hw"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Zero-copy no_std NVIDIA hardware definitions, GPFIFO/pushbuf, GSP RPC wire types, and UAPI ABI"
+
+[features]
+default = []
+alloc = ["volt-core/alloc"]
+std = ["alloc", "volt-core/std"]
+
+[dependencies]
+volt-core = { workspace = true }
+
+[lints]
+workspace = true

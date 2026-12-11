@@ -1,0 +1,19 @@
+[package]
+name = "volt-opt"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Target-independent and SIMT optimization passes over volt-ir"
+
+[features]
+default = []
+alloc = ["volt-core/alloc", "volt-ir/alloc"]
+std = ["alloc", "volt-core/std", "volt-ir/std"]
+
+[dependencies]
+volt-core = { workspace = true }
+volt-ir = { workspace = true }
+
+[lints]
+workspace = true

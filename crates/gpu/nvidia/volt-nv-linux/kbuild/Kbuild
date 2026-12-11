@@ -1,0 +1,5 @@
+obj-m += volt_nv.o
+volt_nv-y := volt_nv_shim.o volt_nv_rust.o
+
+$(obj)/volt_nv_rust.o: $(src)/volt_nv_rust.o_shipped FORCE
+	$(call if_changed,copy)

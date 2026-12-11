@@ -1,0 +1,25 @@
+[package]
+name = "volt-gl"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "OpenGL / GLES ICD implementation built on volt-nv-umd and volt-shader (Mesa replacement)"
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[features]
+default = ["std", "nvidia"]
+alloc = ["volt-core/alloc", "volt-shader/alloc", "volt-gpu/alloc"]
+std = ["alloc", "volt-core/std", "volt-shader/std", "volt-gpu/std"]
+nvidia = ["dep:volt-nv-umd"]
+
+[dependencies]
+volt-core = { workspace = true }
+volt-shader = { workspace = true }
+volt-gpu = { workspace = true }
+volt-nv-umd = { workspace = true, optional = true }
+
+[lints]
+workspace = true

@@ -1,0 +1,28 @@
+[package]
+name = "volt-nv-kmd"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "OS-agnostic no_std NVIDIA Kernel Mode Driver core (runs on Linux kbuild, OSDev kernels, or emulator)"
+
+[features]
+default = []
+alloc = [
+    "volt-core/alloc",
+    "volt-hal/alloc",
+    "volt-gpu/alloc",
+    "volt-nv-hw/alloc",
+    "volt-nv-gsp/alloc",
+]
+std = ["alloc", "volt-core/std"]
+
+[dependencies]
+volt-core = { workspace = true }
+volt-hal = { workspace = true }
+volt-gpu = { workspace = true }
+volt-nv-hw = { workspace = true }
+volt-nv-gsp = { workspace = true }
+
+[lints]
+workspace = true

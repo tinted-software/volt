@@ -1,0 +1,96 @@
+[workspace]
+resolver = "3"
+members = [
+    # Layer 0: Shared no_std zero-copy foundations (kbuild-safe)
+    "crates/core/volt-core",
+    "crates/core/volt-hal",
+
+    # Layer 1: Binary decoding, encoding & lifting (Capstone replacement)
+    "crates/isa/volt-isa",
+    "crates/isa/volt-isa-x86",
+    "crates/isa/volt-isa-arm64",
+    "crates/isa/volt-isa-riscv",
+    "crates/isa/volt-isa-sass",
+
+    # Layer 2: Unified CPU + GPU compiler & shader stack (LLVM / Mesa compiler replacement)
+    "crates/compiler/volt-ir",
+    "crates/compiler/volt-opt",
+    "crates/compiler/volt-codegen",
+    "crates/compiler/volt-shader",
+
+    # Layer 3: System + User emulation (QEMU replacement)
+    "crates/emu/volt-emu",
+    "crates/emu/volt-emu-devices",
+    "crates/emu/volt-emu-user",
+
+    # Layer 4: Multi-GPU driver stack (vendor-agnostic core + per-vendor backends)
+    "crates/gpu/volt-gpu",
+    "crates/gpu/nvidia/volt-nv-hw",
+    "crates/gpu/nvidia/volt-nv-gsp",
+    "crates/gpu/nvidia/volt-nv-kmd",
+    "crates/gpu/nvidia/volt-nv-linux",
+    "crates/gpu/nvidia/volt-nv-umd",
+
+    # Layer 5: Graphics API ICDs (Mesa ICD replacement)
+    "crates/icd/volt-vk",
+    "crates/icd/volt-gl",
+
+    # Tooling (userspace CLI)
+    "tools/volt-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+
+# Zero external crates.io dependencies: internal workspace crates only.
+[workspace.dependencies]
+volt-core = { path = "crates/core/volt-core", default-features = false }
+volt-hal = { path = "crates/core/volt-hal", default-features = false }
+
+volt-isa = { path = "crates/isa/volt-isa", default-features = false }
+volt-isa-x86 = { path = "crates/isa/volt-isa-x86", default-features = false }
+volt-isa-arm64 = { path = "crates/isa/volt-isa-arm64", default-features = false }
+volt-isa-riscv = { path = "crates/isa/volt-isa-riscv", default-features = false }
+volt-isa-sass = { path = "crates/isa/volt-isa-sass", default-features = false }
+
+volt-ir = { path = "crates/compiler/volt-ir", default-features = false }
+volt-opt = { path = "crates/compiler/volt-opt", default-features = false }
+volt-codegen = { path = "crates/compiler/volt-codegen", default-features = false }
+volt-shader = { path = "crates/compiler/volt-shader", default-features = false }
+
+volt-emu = { path = "crates/emu/volt-emu", default-features = false }
+volt-emu-user = { path = "crates/emu/volt-emu-user", default-features = false }
+
+volt-gpu = { path = "crates/gpu/volt-gpu", default-features = false }
+volt-nv-hw = { path = "crates/gpu/nvidia/volt-nv-hw", default-features = false }
+volt-nv-gsp = { path = "crates/gpu/nvidia/volt-nv-gsp", default-features = false }
+volt-nv-kmd = { path = "crates/gpu/nvidia/volt-nv-kmd", default-features = false }
+volt-nv-umd = { path = "crates/gpu/nvidia/volt-nv-umd", default-features = false }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+missing_debug_implementations = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+no_effect_underscore_binding = "warn"
+
+[profile.dev]
+opt-level = 1
+debug = true
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+
+[profile.release-size]
+inherits = "release"
+opt-level = "z"
+lto = "fat"
+strip = true

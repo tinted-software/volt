@@ -1,0 +1,20 @@
+[package]
+name = "volt-nv-umd"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Userspace Mode Driver & kernel IPC/DRM winsys bridge for NVIDIA GPUs"
+
+[features]
+default = ["std"]
+alloc = ["volt-core/alloc", "volt-gpu/alloc", "volt-nv-hw/alloc"]
+std = ["alloc", "volt-core/std", "volt-gpu/std", "volt-nv-hw/std"]
+
+[dependencies]
+volt-core = { workspace = true }
+volt-gpu = { workspace = true }
+volt-nv-hw = { workspace = true }
+
+[lints]
+workspace = true
