@@ -5,17 +5,21 @@
 
 #![no_std]
 
+pub mod fw;
 pub mod payload;
 pub mod queue;
+pub mod radix3;
 pub mod rpc;
 pub mod sequencer;
 pub mod wpr;
 
+pub use fw::{FmcFirmwareSlices, GspFirmwareSlices, find_elf_section};
 pub use payload::{
     GspSystemInfo, RegistryEntry, RegistryType, RegistryValue, RmAllocHeader, RmControlHeader,
     RmFreeParams, encode_registry_table,
 };
 pub use queue::{GSP_MSG_ELEMENT_HEADER_SIZE, GSP_PAGE_SIZE, GspMsgElementHeader, GspRingQueue};
+pub use radix3::{RADIX3_ENTRIES_PER_PAGE, Radix3Layout, build_radix3_contiguous};
 pub use rpc::{GSP_RPC_HEADER_VERSION, GSP_RPC_SIGNATURE, GspRpcHeader, RpcFunction};
 pub use sequencer::{CpuSequencerHeader, SeqCmd, execute_cpu_sequencer};
 pub use wpr::{

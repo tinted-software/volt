@@ -18,6 +18,7 @@ RUSTFLAGS_KERNEL := \
 	-C code-model=kernel \
 	-C force-frame-pointers=yes \
 	-C embed-bitcode=no \
+	-Z plt=yes \
 	-Z retpoline \
 	-Z retpoline-external-thunk \
 	-Z cf-protection=branch \
@@ -91,7 +92,7 @@ $(PWD)/volt_nv_rust.o_shipped: $(WORKSPACE_ROOT)/crates/gpu/nvidia/volt-nv-linux
 		--extern volt_nv_gsp=$(RUST_OUT)/libvolt_nv_gsp.rlib \
 		--extern volt_nv_kmd=$(RUST_OUT)/libvolt_nv_kmd.rlib \
 		-o $(RUST_OUT)/libvolt_nv_linux.a $<
-	ld -r --gc-sections -u volt_nv_linux_probe $(RUST_OUT)/libvolt_nv_linux.a -o $@
+	ld -r --gc-sections -u volt_nv_linux_probe -u volt_nv_linux_prep_gsp_fw $(RUST_OUT)/libvolt_nv_linux.a -o $@
 
 rust: $(PWD)/volt_nv_rust.o_shipped
 

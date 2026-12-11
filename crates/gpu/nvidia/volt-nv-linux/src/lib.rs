@@ -9,7 +9,10 @@
 use core::ffi::c_void;
 use volt_core::{Error, PowerProfile, Result};
 use volt_hal::{Clock, DmaAddr, DmaAllocator, DmaBuffer, MmioRegion, PlatformHal, PowerDomain, PowerState};
-use volt_nv_gsp::{GSP_FW_WPR_META_REV_1, GSP_FW_WPR_META_REV_2, GspFwWprMeta};
+use volt_nv_gsp::{
+    FmcFirmwareSlices, GSP_FW_WPR_META_REV_1, GSP_FW_WPR_META_REV_2, GspFirmwareSlices,
+    GspFwWprMeta, Radix3Layout, build_radix3_contiguous,
+};
 use volt_nv_hw::chipset::{Architecture, decode_vram_size_bytes};
 use volt_nv_hw::regs::{gsp, mmu, pmc};
 pub use volt_nv_kmd::NvDevice;
@@ -29,6 +32,26 @@ pub struct VoltLinuxHalOps {
     pub now_ns: Option<unsafe extern "C" fn(ctx: *mut c_void) -> u64>,
     pub delay_us: Option<unsafe extern "C" fn(ctx: *mut c_void, us: u32)>,
     pub sleep_us: Option<unsafe extern "C" fn(ctx: *mut c_void, us: u32)>,
+    pub dma_alloc_coherent:
+        Option<unsafe extern "C" fn(ctx: *mut c_void, size: usize, out_dma: *mut u64) -> *mut u8>,
+    pub dma_free_coherent:
+        Option<unsafe extern "C" fn(ctx: *mut c_void, size: usize, cpu_ptr: *mut u8, dma_addr: u64)>,
+}
+
+/// Summary of zero-copy parsed GSP/FMC firmware images and Radix-3 DMA setup.
+#[derive(Debug, Clone, Copy, Default)]
+#[repr(C)]
+pub struct VoltFwPrepSummary {
+    pub gsp_fwimage_bytes: u64,
+    pub gsp_sig_bytes: u32,
+    pub fmc_image_bytes: u32,
+    pub fmc_hash_bytes: u32,
+    pub fmc_sig_bytes: u32,
+    pub radix3_table_pages: u32,
+    pub radix3_table_bytes: u32,
+    pub radix3_dma_addr: u64,
+    pub wpr2_start: u64,
+    pub wpr2_end: u64,
 }
 
 /// Probe summary returned to `volt_nv_shim.c` for clean `dev_info` logging.
@@ -329,6 +352,107 @@ pub unsafe extern "C" fn volt_nv_linux_probe(
         wpr_layout_ok,
         wpr2_start,
         wpr2_end,
+    };
+
+    // SAFETY: `out` checked non-null above.
+    unsafe { *out = summary };
+    0
+}
+
+/// Zero-copy parses `gsp-*.bin` (ELF64) and `fmc-*.bin` (ELF32), computes the exact
+/// WPR2 layout and Radix-3 table dimensions, verifies coherent DMA allocation & Radix-3
+/// population, and frees the test DMA buffer cleanly before returning.
+///
+/// # Safety
+/// `ops`, `gsp_fw`, `fmc_fw`, and `out` must be valid for their respective lengths.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn volt_nv_linux_prep_gsp_fw(
+    ops: *const VoltLinuxHalOps,
+    pci_device_id: u16,
+    vram_bytes: u64,
+    gsp_fw: *const u8,
+    gsp_fw_len: usize,
+    fmc_fw: *const u8,
+    fmc_fw_len: usize,
+    out: *mut VoltFwPrepSummary,
+) -> i32 {
+    if ops.is_null() || gsp_fw.is_null() || fmc_fw.is_null() || out.is_null() {
+        return -22; // -EINVAL
+    }
+
+    // SAFETY: Non-null checked above; caller guarantees valid slices for call duration.
+    let ops_val = unsafe { *ops };
+    let gsp_bytes = unsafe { core::slice::from_raw_parts(gsp_fw, gsp_fw_len) };
+    let fmc_bytes = unsafe { core::slice::from_raw_parts(fmc_fw, fmc_fw_len) };
+
+    let hal = LinuxHal::new(ops_val);
+    let dev = match NvDevice::probe(hal, pci_device_id) {
+        Ok(d) => d,
+        Err(_) => return -19, // -ENODEV
+    };
+    let chip = dev.chipset();
+
+    let gsp_slices = match GspFirmwareSlices::parse(gsp_bytes, chip) {
+        Ok(s) => s,
+        Err(_) => return -22, // -EINVAL
+    };
+    let fmc_slices = match FmcFirmwareSlices::parse(fmc_bytes) {
+        Ok(s) => s,
+        Err(_) => return -22, // -EINVAL
+    };
+
+    let r3_layout = match Radix3Layout::compute(gsp_slices.fwimage.len()) {
+        Ok(l) => l,
+        Err(_) => return -12, // -ENOMEM
+    };
+
+    let rev = if chip.uses_hopper_gsp_boot() {
+        GSP_FW_WPR_META_REV_2
+    } else {
+        GSP_FW_WPR_META_REV_1
+    };
+    let wpr_meta = match GspFwWprMeta::compute_layout(
+        vram_bytes,
+        gsp_slices.fwimage.len() as u64,
+        fmc_slices.image.len() as u64,
+        rev,
+    ) {
+        Ok(m) => m,
+        Err(_) => return -12, // -ENOMEM
+    };
+
+    // Exercise real kernel coherent DMA allocation + zero-copy Radix-3 table build.
+    let mut radix3_dma_addr = 0u64;
+    if let (Some(alloc_fn), Some(free_fn)) = (ops_val.dma_alloc_coherent, ops_val.dma_free_coherent)
+    {
+        let table_bytes = r3_layout.table_bytes();
+        // SAFETY: Callback provided by Linux PCI shim for coherent DMA allocation.
+        let cpu_ptr = unsafe { alloc_fn(ops_val.ctx, table_bytes, &mut radix3_dma_addr) };
+        if cpu_ptr.is_null() {
+            return -12; // -ENOMEM
+        }
+        // SAFETY: `cpu_ptr` is a newly allocated coherent DMA buffer of `table_bytes` bytes.
+        let table_slice = unsafe { core::slice::from_raw_parts_mut(cpu_ptr, table_bytes) };
+        let build_res =
+            build_radix3_contiguous(table_slice, radix3_dma_addr, 0, gsp_slices.fwimage.len());
+        // SAFETY: Free immediately after verification so there are zero DMA leaks.
+        unsafe { free_fn(ops_val.ctx, table_bytes, cpu_ptr, radix3_dma_addr) };
+        if build_res.is_err() {
+            return -22;
+        }
+    }
+
+    let summary = VoltFwPrepSummary {
+        gsp_fwimage_bytes: gsp_slices.fwimage.len() as u64,
+        gsp_sig_bytes: gsp_slices.signature.len() as u32,
+        fmc_image_bytes: fmc_slices.image.len() as u32,
+        fmc_hash_bytes: fmc_slices.hash.len() as u32,
+        fmc_sig_bytes: fmc_slices.signature.len() as u32,
+        radix3_table_pages: r3_layout.total_table_pages as u32,
+        radix3_table_bytes: r3_layout.table_bytes() as u32,
+        radix3_dma_addr,
+        wpr2_start: wpr_meta.gsp_fw_wpr_start,
+        wpr2_end: wpr_meta.gsp_fw_wpr_end,
     };
 
     // SAFETY: `out` checked non-null above.
