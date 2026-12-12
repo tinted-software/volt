@@ -2100,6 +2100,650 @@ pub unsafe extern "C" fn volt_nv_linux_vram_wr32(
     0
 }
 
+/// Detailed result of the live Blackwell Copy Engine (`0xCA6F` / `0xCAB5`) H2D + D2H DMA self-test.
+#[derive(Debug, Clone, Copy, Default)]
+#[repr(C)]
+pub struct VoltCeDmaResult {
+    /// Last step reached (1=mthd_sz, 2=vram, 3=client, 4=dev, 5=subdev, 6=vas, 7=pdes,
+    /// 8=map, 9=chan, 10=copy, 11=sched, 12=submit, 13=verify, 14=teardown).
+    pub step: u32,
+    /// RM status code of the failing step (0 on success).
+    pub rm_status: u32,
+    pub ce_index: u32,
+    pub runlist: u32,
+    pub work_submit_token: u32,
+    pub mthd_buf_size: u32,
+    pub sema_value: u32,
+    pub dwords_checked: u32,
+    pub dwords_mismatched: u32,
+    pub vram_word0: u32,
+    pub vram_word_last: u32,
+    pub free_status: u32,
+    pub elapsed_us: u32,
+    pub passed: u8,
+    pub _pad: [u8; 3],
+}
+
+/// Allocates a Blackwell Copy Engine (`0xCA6F` + `0xCAB5`) channel on `(ce_index, runlist)`,
+/// maps a 6-level MMU V3 VA space covering Host Sysmem + GDDR7 VRAM buffers, executes a
+/// hardware H2D (Sysmem -> VRAM) + D2H (VRAM -> Sysmem) 4 KiB roundtrip DMA copy +
+/// completion semaphore release via BAR1 VF doorbell, verifies bit-exact data integrity,
+/// and cleanly tears down the RM client.
+///
+/// # Safety
+/// All pointers must be valid (`ce_buf_cpu >= 64 KiB`, `elem_buf >= 64 KiB`, `rpc_scratch >= 8 KiB`).
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn volt_nv_linux_ce_dma_selftest(
+    ops: *const VoltLinuxHalOps,
+    doorbell_ring: Option<unsafe extern "C" fn(ctx: *mut c_void, token: u32)>,
+    doorbell_ctx: *mut c_void,
+    shared_q_cpu: *mut u8,
+    shared_q_bytes: usize,
+    elem_buf: *mut u8,
+    elem_buf_bytes: usize,
+    rpc_scratch: *mut u8,
+    rpc_scratch_bytes: usize,
+    ce_buf_cpu: *mut u8,
+    ce_buf_dma: u64,
+    ce_buf_bytes: usize,
+    ce_index: u32,
+    runlist: u32,
+    pool: *mut volt_nv_gsp::vram::VramPool,
+    state: *mut VoltGspInitSummary,
+    out: *mut VoltCeDmaResult,
+) -> i32 {
+    use volt_nv_gsp::ce::*;
+    use volt_nv_gsp::msgq::*;
+    use volt_nv_gsp::rmapi::*;
+    use volt_nv_gsp::vram::*;
+
+    if ops.is_null()
+        || doorbell_ring.is_none()
+        || shared_q_cpu.is_null()
+        || elem_buf.is_null()
+        || rpc_scratch.is_null()
+        || ce_buf_cpu.is_null()
+        || pool.is_null()
+        || state.is_null()
+        || out.is_null()
+    {
+        return -22;
+    }
+    const CMD_PAGES: usize = 64;
+    const STAT_PAGES: usize = 128;
+    const CMDQ_OFF: usize = 4096;
+    const CMDQ_LEN: usize = CMD_PAGES * 4096;
+    const STATQ_OFF: usize = CMDQ_OFF + CMDQ_LEN;
+    const STATQ_LEN: usize = STAT_PAGES * 4096;
+    if shared_q_bytes < STATQ_OFF + STATQ_LEN
+        || elem_buf_bytes < ELEMENT_SIZE_MAX as usize
+        || rpc_scratch_bytes < 8192
+        || ce_buf_bytes < 64 * 1024
+    {
+        return -22;
+    }
+
+    // SAFETY: Checked non-null and lengths above.
+    let ops_val = unsafe { *ops };
+    let hal = LinuxHal::new(ops_val);
+    let shared_q = unsafe { core::slice::from_raw_parts_mut(shared_q_cpu, shared_q_bytes) };
+    let staging = unsafe { core::slice::from_raw_parts_mut(elem_buf, ELEMENT_SIZE_MAX as usize) };
+    let scratch = unsafe { core::slice::from_raw_parts_mut(rpc_scratch, 8192) };
+    let (rpc_buf, param_buf) = scratch.split_at_mut(4096);
+    let ce_buf = unsafe { core::slice::from_raw_parts_mut(ce_buf_cpu, 64 * 1024) };
+    let pool_ref = unsafe { &mut *pool };
+    let st = unsafe { &mut *state };
+    let res = unsafe { &mut *out };
+    *res = VoltCeDmaResult {
+        ce_index,
+        runlist,
+        ..VoltCeDmaResult::default()
+    };
+
+    let mut mq = MsgqV2::new();
+    let tx_hdr = MsgqTxHeaderV2::new(CMDQ_LEN as u32, ELEMENT_SIZE_MIN, ELEMENT_SIZE_MIN);
+    let mut regs = MmioMsgqRegs(hal.bar0());
+    let live_tx_tail = regs.read(gsp_queue_tail(0));
+    if mq.tx_attach(
+        tx_hdr,
+        gsp_queue_head(0),
+        gsp_queue_tail(0),
+        st.cmdq_write_ptr,
+        live_tx_tail,
+    ) != 0
+    {
+        return -22;
+    }
+    let mut hdr_bytes = [0u8; MsgqTxHeaderV2::SIZE];
+    unsafe {
+        let src = shared_q.as_ptr().add(STATQ_OFF);
+        for (i, b) in hdr_bytes.iter_mut().enumerate() {
+            *b = core::ptr::read_volatile(src.add(i));
+        }
+    }
+    let Ok(their) = MsgqTxHeaderV2::decode(&mut volt_core::ByteView::new(&hdr_bytes)) else {
+        return -5;
+    };
+    if mq.rx_attach(
+        &their,
+        STATQ_LEN as u32,
+        ELEMENT_SIZE_MIN,
+        gsp_msgq_head(0),
+        gsp_msgq_tail(0),
+        st.msgq_read_ptr,
+    ) != 0
+    {
+        return -5;
+    }
+
+    let mut mem = SharedQueueMem {
+        shared_q,
+        cmdq_off: CMDQ_OFF,
+        cmdq_len: CMDQ_LEN,
+        statq_off: STATQ_OFF,
+        statq_len: STATQ_LEN,
+    };
+    let mut client = GspRmClient::new(mq, st.rpc_seq);
+    let mut win = Bar0VramWindow::new(true);
+    const TIMEOUT_MS: u32 = 2000;
+
+    // Handles (disjoint from internal GSP-RM client and userspace).
+    const H_CLIENT: u32 = 0xC1E0_F002;
+    const H_DEVICE: u32 = 0xCAF0_0010;
+    const H_SUBDEV: u32 = 0xCAF0_0011;
+    const H_GROUP: u32 = 0xCAF0_0012;
+    const H_VASPACE: u32 = 0xBABA_0052;
+    const H_NOTIFIER: u32 = 0xBABA_0053;
+    const H_USERD: u32 = 0xBABA_0054;
+    const H_CHANNEL: u32 = 0xBABA_0055;
+    const H_COPY: u32 = 0xBABA_0056;
+    const CHID: u32 = 1;
+    const TSG_ID: u32 = 1;
+
+    // GPU VAs (strictly outside GSP-RM split-VAS reserved [0x1_0000_0000..0x1_2000_0000)).
+    const PB_VA: u64 = 0x0000_0010_0000_0000;
+    const GPFIFO_VA: u64 = PB_VA + 0x1000;
+    const SEMA_VA: u64 = PB_VA + 0x1800;
+    const SRC_VA: u64 = PB_VA + 0x2000;
+    const DST_VA: u64 = PB_VA + 0x3000;
+    const VRAM_VA: u64 = PB_VA + 0x4000;
+    const NOTIFIER_VA: u64 = PB_VA + 0x0010_0000;
+    const GPFIFO_ENTRIES: u32 = 128;
+    const SEMA_MAGIC: u32 = 0xC0DE_D04E;
+
+    let mut client_allocated = false;
+    let mut inst_vram = 0u64;
+    let mut userd_vram = 0u64;
+    let mut vram_buf_pa = 0u64;
+    let mut vas_root = 0u64;
+
+    let run_ret: i32 = (|| -> i32 {
+        // 1. Query fault method buffer size on GSP-RM internal subdevice.
+        res.step = 1;
+        let mut sz_buf = [0u8; 4];
+        match client.rm_control(
+            &mut regs,
+            &mut mem,
+            hal.clock(),
+            staging,
+            rpc_buf,
+            st.static_cfg.internal_client,
+            st.static_cfg.internal_subdevice,
+            CMD_CE_GET_FAULT_METHOD_BUFFER_SIZE,
+            &mut sz_buf,
+            TIMEOUT_MS,
+        ) {
+            Ok((0, 4)) => {
+                let sz = u32::from_le_bytes(sz_buf);
+                res.mthd_buf_size = sz;
+                if sz == 0 || sz as usize > 32 * 1024 {
+                    return -22;
+                }
+            }
+            Ok((rm_st, _)) => {
+                res.rm_status = rm_st;
+                return -5;
+            }
+            Err(_) => return -5,
+        }
+
+        // 2. Allocate instance block, USERD, and 4 KiB VRAM test buffer from VramPool.
+        res.step = 2;
+        inst_vram = match pool_ref.alloc_zeroed(hal.bar0(), &mut win, 4096, 4096) {
+            Ok(pa) => pa,
+            Err(_) => return -12,
+        };
+        userd_vram = match pool_ref.alloc_zeroed(hal.bar0(), &mut win, 4096, 4096) {
+            Ok(pa) => pa,
+            Err(_) => return -12,
+        };
+        vram_buf_pa = match pool_ref.alloc_zeroed(hal.bar0(), &mut win, 4096, 4096) {
+            Ok(pa) => pa,
+            Err(_) => return -12,
+        };
+
+        // 3. Allocate Client (NV01_ROOT).
+        res.step = 3;
+        if encode_client_params(param_buf, H_CLIENT).is_err() {
+            return -22;
+        }
+        match client.rm_alloc(
+            &mut regs,
+            &mut mem,
+            hal.clock(),
+            staging,
+            rpc_buf,
+            H_CLIENT,
+            0,
+            H_CLIENT,
+            CLASS_ROOT,
+            &mut param_buf[..CLIENT_PARAMS_BYTES],
+            TIMEOUT_MS,
+        ) {
+            Ok(0) => client_allocated = true,
+            Ok(rm_st) => {
+                res.rm_status = rm_st;
+                return -5;
+            }
+            Err(_) => return -5,
+        }
+
+        // 4. Allocate Device (NV01_DEVICE_0).
+        res.step = 4;
+        if encode_device_params(param_buf, H_CLIENT).is_err() {
+            return -22;
+        }
+        match client.rm_alloc(
+            &mut regs,
+            &mut mem,
+            hal.clock(),
+            staging,
+            rpc_buf,
+            H_CLIENT,
+            H_CLIENT,
+            H_DEVICE,
+            CLASS_DEVICE,
+            &mut param_buf[..DEVICE_PARAMS_BYTES],
+            TIMEOUT_MS,
+        ) {
+            Ok(0) => {}
+            Ok(rm_st) => {
+                res.rm_status = rm_st;
+                return -5;
+            }
+            Err(_) => return -5,
+        }
+
+        // 5. Allocate Subdevice (NV20_SUBDEVICE_0).
+        res.step = 5;
+        if encode_subdevice_params(param_buf).is_err() {
+            return -22;
+        }
+        match client.rm_alloc(
+            &mut regs,
+            &mut mem,
+            hal.clock(),
+            staging,
+            rpc_buf,
+            H_CLIENT,
+            H_DEVICE,
+            H_SUBDEV,
+            CLASS_SUBDEVICE,
+            &mut param_buf[..SUBDEVICE_PARAMS_BYTES],
+            TIMEOUT_MS,
+        ) {
+            Ok(0) => {}
+            Ok(rm_st) => {
+                res.rm_status = rm_st;
+                return -5;
+            }
+            Err(_) => return -5,
+        }
+
+        // 6. Allocate kernel-managed FERMI_VASPACE_A (0x90F1).
+        res.step = 6;
+        if encode_vaspace_params(param_buf).is_err() {
+            return -22;
+        }
+        match client.rm_alloc(
+            &mut regs,
+            &mut mem,
+            hal.clock(),
+            staging,
+            rpc_buf,
+            H_CLIENT,
+            H_DEVICE,
+            H_VASPACE,
+            CLASS_VASPACE,
+            &mut param_buf[..VASPACE_PARAMS_BYTES],
+            TIMEOUT_MS,
+        ) {
+            Ok(0) => {}
+            Ok(rm_st) => {
+                res.rm_status = rm_st;
+                return -5;
+            }
+            Err(_) => return -5,
+        }
+
+        // 7. Allocate MMU V3 server-reserved PDEs and register via 0x90F1_0106.
+        res.step = 7;
+        vas_root = match vas_alloc_server_pdes_v3(
+            hal.bar0(),
+            &mut win,
+            hal.clock(),
+            pool_ref,
+            &mut param_buf[..SERVER_PDES_PARAMS_BYTES],
+        ) {
+            Ok(r) => r,
+            Err(_) => return -12,
+        };
+        match client.rm_control(
+            &mut regs,
+            &mut mem,
+            hal.clock(),
+            staging,
+            rpc_buf,
+            H_CLIENT,
+            H_VASPACE,
+            CMD_VASPACE_COPY_SERVER_RESERVED_PDES,
+            &mut param_buf[..SERVER_PDES_PARAMS_BYTES],
+            TIMEOUT_MS,
+        ) {
+            Ok((0, _)) => {}
+            Ok((rm_st, _)) => {
+                res.rm_status = rm_st;
+                return -5;
+            }
+            Err(_) => return -5,
+        }
+
+        // 8. Map PB + GPFIFO/SEMA + SRC + DST (sysmem), VRAM test page (vidmem), and Notifier (sysmem).
+        res.step = 8;
+        let sys_pages = [
+            ce_buf_dma,
+            ce_buf_dma + 0x1000,
+            ce_buf_dma + 0x2000,
+            ce_buf_dma + 0x3000,
+        ];
+        if vas_map_4k_v3(
+            hal.bar0(),
+            &mut win,
+            hal.clock(),
+            pool_ref,
+            vas_root,
+            PB_VA,
+            &sys_pages,
+            true,
+            0,
+        )
+        .is_err()
+        {
+            return -5;
+        }
+        if vas_map_4k_v3(
+            hal.bar0(),
+            &mut win,
+            hal.clock(),
+            pool_ref,
+            vas_root,
+            VRAM_VA,
+            &[vram_buf_pa],
+            false,
+            0,
+        )
+        .is_err()
+        {
+            return -5;
+        }
+        if vas_map_4k_v3(
+            hal.bar0(),
+            &mut win,
+            hal.clock(),
+            pool_ref,
+            vas_root,
+            NOTIFIER_VA,
+            &[ce_buf_dma + 0x4000],
+            true,
+            0,
+        )
+        .is_err()
+        {
+            return -5;
+        }
+
+        // 9. Allocate BLACKWELL_CHANNEL_GPFIFO_B (0xCA6F) on `ce_index`.
+        res.step = 9;
+        let ch_cfg = ChannelAllocR620 {
+            h_error_notifier: H_NOTIFIER,
+            h_vaspace: H_VASPACE,
+            h_userd: H_USERD,
+            h_phys_channel_group: H_GROUP,
+            ce_index,
+            chid: CHID,
+            tsg: TSG_ID,
+            gpfifo_va: GPFIFO_VA,
+            gpfifo_entries: GPFIFO_ENTRIES,
+            inst_vram,
+            userd_vram,
+            mthd_dma: ce_buf_dma + 0x8000,
+            mthd_size: u64::from(res.mthd_buf_size),
+            notifier_dma: ce_buf_dma + 0x4000,
+            notifier_size: 0x30,
+        };
+        if encode_channel_params_r620(param_buf, &ch_cfg).is_err() {
+            return -22;
+        }
+        match client.rm_alloc(
+            &mut regs,
+            &mut mem,
+            hal.clock(),
+            staging,
+            rpc_buf,
+            H_CLIENT,
+            H_DEVICE,
+            H_CHANNEL,
+            CLASS_CHANNEL_GB20X,
+            &mut param_buf[..CHANNEL_ALLOC_BYTES_R620],
+            TIMEOUT_MS,
+        ) {
+            Ok(0) => {}
+            Ok(rm_st) => {
+                res.rm_status = rm_st;
+                return -5;
+            }
+            Err(_) => return -5,
+        }
+
+        // 10. Allocate BLACKWELL_DMA_COPY_B (0xCAB5) under channel.
+        res.step = 10;
+        if encode_copy_params(param_buf, ce_index).is_err() {
+            return -22;
+        }
+        match client.rm_alloc(
+            &mut regs,
+            &mut mem,
+            hal.clock(),
+            staging,
+            rpc_buf,
+            H_CLIENT,
+            H_CHANNEL,
+            H_COPY,
+            CLASS_COPY_GB20X,
+            &mut param_buf[..COPY_PARAMS_BYTES],
+            TIMEOUT_MS,
+        ) {
+            Ok(0) => {}
+            Ok(rm_st) => {
+                res.rm_status = rm_st;
+                return -5;
+            }
+            Err(_) => return -5,
+        }
+
+        // 11. Schedule channel via NVA06F_CTRL_CMD_GPFIFO_SCHEDULE (0xA06F_0103).
+        res.step = 11;
+        param_buf[0] = 1; // bEnable
+        param_buf[1] = 0; // bSkipSubmit
+        param_buf[2] = 0; // bSkipEnable
+        match client.rm_control(
+            &mut regs,
+            &mut mem,
+            hal.clock(),
+            staging,
+            rpc_buf,
+            H_CLIENT,
+            H_CHANNEL,
+            CMD_GPFIFO_SCHEDULE,
+            &mut param_buf[..SCHEDULE_PARAMS_BYTES],
+            TIMEOUT_MS,
+        ) {
+            Ok((0, _)) => {}
+            Ok((rm_st, _)) => {
+                res.rm_status = rm_st;
+                return -5;
+            }
+            Err(_) => return -5,
+        }
+
+        // 12. Prepare test buffers, pushbuffer, GPFIFO entry 0, USERD.GPPut, and ring BAR1 doorbell!
+        res.step = 12;
+        let token = work_submit_token_gb20x(runlist, CHID);
+        res.work_submit_token = token;
+        let _ = write_work_submit_token_notifier(
+            &mut ce_buf[0x4000..0x4030],
+            hal.clock().now_ns(),
+            token,
+        );
+
+        // Fill 4 KiB H2D source buffer (+0x2000), zero D2H dest (+0x3000) and semaphore (+0x1800).
+        for i in 0..1024u32 {
+            let pat = 0xDEAD_0000u32 ^ i.wrapping_mul(0x0101_0101);
+            let off = 0x2000 + (i as usize) * 4;
+            ce_buf[off..off + 4].copy_from_slice(&pat.to_le_bytes());
+        }
+        for b in &mut ce_buf[0x3000..0x4000] {
+            *b = core::hint::black_box(0);
+        }
+        ce_buf[0x1800..0x1804].copy_from_slice(&0u32.to_le_bytes());
+
+        let mut pb_words = [0u32; 32];
+        let Ok(pb_dwords) = encode_ce_roundtrip_copy_push(
+            &mut pb_words,
+            SRC_VA,
+            VRAM_VA,
+            DST_VA,
+            4096,
+            SEMA_VA,
+            SEMA_MAGIC,
+        ) else {
+            return -22;
+        };
+        for (i, &w) in pb_words[..pb_dwords].iter().enumerate() {
+            ce_buf[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        let gp = encode_gpfifo_entry(PB_VA, pb_dwords as u32);
+        ce_buf[0x1000..0x1004].copy_from_slice(&gp[0].to_le_bytes());
+        ce_buf[0x1004..0x1008].copy_from_slice(&gp[1].to_le_bytes());
+
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        if win.wr32(hal.bar0(), userd_vram + USERD_GP_PUT_OFFSET, 1).is_err()
+            || win.fb_flush(hal.bar0(), hal.clock()).is_err()
+        {
+            return -5;
+        }
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+
+        let t0 = hal.clock().now_ns();
+        // SAFETY: `doorbell_ring` checked `is_some()` above.
+        unsafe { (doorbell_ring.unwrap())(doorbell_ctx, token) };
+
+        // 13. Poll completion semaphore (up to 500 ms) and verify all 1024 dwords + VRAM contents!
+        res.step = 13;
+        let deadline = t0.saturating_add(500_000_000);
+        let sema_ptr = unsafe { ce_buf_cpu.add(0x1800).cast::<u32>() };
+        let mut got_sema = 0u32;
+        while hal.clock().now_ns() < deadline {
+            core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+            got_sema = unsafe { core::ptr::read_volatile(sema_ptr) };
+            if got_sema == SEMA_MAGIC {
+                break;
+            }
+            hal.clock().delay_us(20);
+        }
+        let elapsed_ns = hal.clock().now_ns().saturating_sub(t0);
+        res.elapsed_us = (elapsed_ns / 1000) as u32;
+        res.sema_value = got_sema;
+        if got_sema != SEMA_MAGIC {
+            return -110;
+        }
+
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+        let mut mismatches = 0u32;
+        for i in 0..1024u32 {
+            let want = 0xDEAD_0000u32 ^ i.wrapping_mul(0x0101_0101);
+            let off = 0x3000 + (i as usize) * 4;
+            let got = unsafe { core::ptr::read_volatile(ce_buf_cpu.add(off).cast::<u32>()) };
+            if got != want {
+                mismatches += 1;
+            }
+        }
+        res.dwords_checked = 1024;
+        res.dwords_mismatched = mismatches;
+        res.vram_word0 = win.rd32(hal.bar0(), vram_buf_pa).unwrap_or(0);
+        res.vram_word_last = win.rd32(hal.bar0(), vram_buf_pa + 4092).unwrap_or(0);
+        if mismatches == 0
+            && res.vram_word0 == 0xDEAD_0000
+            && res.vram_word_last == (0xDEAD_0000u32 ^ 1023u32.wrapping_mul(0x0101_0101))
+        {
+            res.passed = 1;
+            0
+        } else {
+            -5
+        }
+    })();
+
+    // 14. Clean teardown: free RM client hierarchy, flush FB + invalidate VAS TLB, release VRAM pages.
+    if client_allocated {
+        if let Ok(fst) = client.rm_free(
+            &mut regs,
+            &mut mem,
+            hal.clock(),
+            staging,
+            H_CLIENT,
+            0,
+            H_CLIENT,
+            TIMEOUT_MS,
+        ) {
+            res.free_status = fst;
+        }
+    }
+    if vas_root != 0 {
+        let _ = win.fb_flush(hal.bar0(), hal.clock());
+        let _ = win.tlb_invalidate(hal.bar0(), hal.clock(), Some(vas_root));
+    }
+    if res.free_status == 0 {
+        if vram_buf_pa != 0 {
+            pool_ref.free(vram_buf_pa, 4096);
+        }
+        if userd_vram != 0 {
+            pool_ref.free(userd_vram, 4096);
+        }
+        if inst_vram != 0 {
+            pool_ref.free(inst_vram, 4096);
+        }
+    }
+
+    // Sync live MSGQ v2.0 pointers & RPC sequence back to `state` for clean GSP_SUSPEND on remove.
+    st.cmdq_read_ptr = regs.read(gsp_queue_tail(0));
+    st.cmdq_write_ptr = client.mq.tx_write_ptr();
+    st.msgq_read_ptr = client.mq.rx_read_ptr();
+    st.msgq_write_ptr = regs.read(gsp_msgq_head(0));
+    st.rpc_seq = client.next_seq;
+    run_ret
+}
+
 /// Result of programming the Hopper/Blackwell FMC BootROM registers and (optionally)
 /// launching `RISCV_CPUCTL_STARTCPU`.
 #[derive(Debug, Clone, Copy, Default)]

@@ -39,6 +39,10 @@ static bool probe_controls = true;
 module_param(probe_controls, bool, 0444);
 MODULE_PARM_DESC(probe_controls, "Run post-GSP_INIT R620 RM subdevice controls (engines, GR0 buffers, display, telemetry) (default: true)");
 
+static bool test_ce_dma = true;
+module_param(test_ce_dma, bool, 0444);
+MODULE_PARM_DESC(test_ce_dma, "Run live Blackwell Copy Engine (0xCA6F/0xCAB5) H2D+D2H DMA self-test (default: true)");
+
 static char *gsp_fw_path = "nvidia/gb207/gsp/gsp-570.144.bin";
 module_param(gsp_fw_path, charp, 0444);
 MODULE_PARM_DESC(gsp_fw_path, "Firmware path for GSP-RM ELF (e.g. nvidia/620.70.10/gsp_ga10x.bin)");
@@ -286,6 +290,24 @@ struct volt_bar1_identity_state {
 	u8 _pad[3];
 };
 
+struct volt_ce_dma_result {
+	u32 step;
+	u32 rm_status;
+	u32 ce_index;
+	u32 runlist;
+	u32 work_submit_token;
+	u32 mthd_buf_size;
+	u32 sema_value;
+	u32 dwords_checked;
+	u32 dwords_mismatched;
+	u32 vram_word0;
+	u32 vram_word_last;
+	u32 free_status;
+	u32 elapsed_us;
+	u8 passed;
+	u8 _pad[3];
+};
+
 struct volt_fmc_boot_result {
 	u32 br_retcode;
 	u32 mailbox0;
@@ -366,6 +388,23 @@ extern int volt_nv_linux_vram_rd32(const struct volt_linux_hal_ops *ops,
 extern int volt_nv_linux_vram_wr32(const struct volt_linux_hal_ops *ops,
 				   u64 fb_pa,
 				   u32 val);
+extern int volt_nv_linux_ce_dma_selftest(const struct volt_linux_hal_ops *ops,
+					 void (*doorbell_ring)(void *ctx, u32 token),
+					 void *doorbell_ctx,
+					 u8 *shared_q_cpu,
+					 size_t shared_q_bytes,
+					 u8 *elem_buf,
+					 size_t elem_buf_bytes,
+					 u8 *rpc_scratch,
+					 size_t rpc_scratch_bytes,
+					 u8 *ce_buf_cpu,
+					 u64 ce_buf_dma,
+					 size_t ce_buf_bytes,
+					 u32 ce_index,
+					 u32 runlist,
+					 struct volt_vram_pool *pool,
+					 struct volt_gsp_init_summary *state,
+					 struct volt_ce_dma_result *out);
 extern int volt_nv_linux_build_radix3_sg(u8 *table_cpu,
 					 size_t table_bytes,
 					 u64 table_dma,
@@ -447,6 +486,16 @@ struct volt_nv_priv {
 	u64 client_heap_limit;
 	bool gsp_running;
 };
+
+static void volt_bar1_doorbell_ring(void *ctx, u32 token)
+{
+	void __iomem *db_page = ctx;
+
+	if (db_page) {
+		writel(token, db_page + 0x90);
+		wmb();
+	}
+}
 
 static void volt_free_gsp_dma(struct volt_nv_priv *priv)
 {
@@ -1015,6 +1064,65 @@ static int volt_stage_and_boot_gb20x(struct volt_nv_priv *priv,
 							 (unsigned long long)probe_va,
 							 pr_ok ? "PASS" : "FAIL",
 							 got_bar1, got_pramin);
+
+						/* Run live Blackwell Copy Engine H2D + D2H hardware DMA self-test. */
+						if (pr_ok && test_ce_dma) {
+							u32 ce_idx = 4, ce_rl = 13;
+							u32 ei;
+							void __iomem *db_map;
+							u8 *ce_cpu;
+							dma_addr_t ce_dma = 0;
+							struct volt_ce_dma_result ce_res;
+							int cret;
+
+							/* Pick lowest exposed async non-GRCE copy engine from device info table if available. */
+							for (ei = 0; ei < priv->rm_probe.num_engines && ei < VOLT_MAX_FIFO_ENGINES; ei++) {
+								const struct volt_fifo_engine_entry *e = &priv->rm_probe.engines[ei];
+
+								if (e->rm_engine_type >= 9 && e->rm_engine_type <= 28 && e->runlist != 0) {
+									u32 idx = e->rm_engine_type - 9;
+
+									if ((priv->rm_probe.stubbed_ce_mask & (1U << idx)) == 0) {
+										ce_idx = idx;
+										ce_rl = e->runlist;
+										break;
+									}
+								}
+							}
+
+							db_map = ioremap(pci_resource_start(priv->pdev, 1) + priv->bar1_state.doorbell_bar1_off, PAGE_SIZE);
+							ce_cpu = dma_alloc_coherent(dev, 64 * 1024, &ce_dma, GFP_KERNEL);
+							if (db_map && ce_cpu) {
+								memset(ce_cpu, 0, 64 * 1024);
+								memset(&ce_res, 0, sizeof(ce_res));
+								cret = volt_nv_linux_ce_dma_selftest(
+									ops,
+									volt_bar1_doorbell_ring, db_map,
+									priv->cmdq_cpu, priv->cmdq_bytes,
+									priv->elem_buf, VOLT_ELEM_BUF_BYTES,
+									priv->rpc_scratch, VOLT_RPC_SCRATCH_BYTES,
+									ce_cpu, (u64)ce_dma, 64 * 1024,
+									ce_idx, ce_rl,
+									&priv->vram_pool, &priv->init_sum,
+									&ce_res);
+								dev_info(dev,
+									 "volt_nv: CE%u (rl=%u) H2D+D2H DMA self-test: %s (ret=%d, step=%u, rm_st=0x%x, token=0x%08x, mthd=%u B, sema=0x%08x, checked=%u, mismatch=%u, vram=[0x%08x..0x%08x], free_st=0x%x, %u us)\n",
+									 ce_res.ce_index, ce_res.runlist,
+									 (cret == 0 && ce_res.passed) ? "PASS" : "FAIL",
+									 cret, ce_res.step, ce_res.rm_status,
+									 ce_res.work_submit_token, ce_res.mthd_buf_size,
+									 ce_res.sema_value, ce_res.dwords_checked,
+									 ce_res.dwords_mismatched,
+									 ce_res.vram_word0, ce_res.vram_word_last,
+									 ce_res.free_status, ce_res.elapsed_us);
+							} else {
+								dev_err(dev, "volt_nv: CE DMA self-test alloc/ioremap failed\n");
+							}
+							if (ce_cpu)
+								dma_free_coherent(dev, 64 * 1024, ce_cpu, ce_dma);
+							if (db_map)
+								iounmap(db_map);
+						}
 					} else {
 						dev_err(dev, "volt_nv: init_mmu_bar1 failed: %d\n", mret);
 					}

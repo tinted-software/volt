@@ -5,6 +5,7 @@
 
 #![no_std]
 
+pub mod ce;
 pub mod fmc;
 pub mod fsp;
 pub mod fw;
