@@ -12,6 +12,7 @@ pub mod msgq;
 pub mod payload;
 pub mod queue;
 pub mod radix3;
+pub mod rmapi;
 pub mod rpc;
 pub mod sequencer;
 pub mod wpr;

@@ -280,7 +280,7 @@ mod tests {
 
         // Host sends GSP_SET_SYSTEM_INFO -> rings doorbell QUEUE_HEAD_0 to 1.
         let seq = dev
-            .send_gsp_rpc(&mut cmdq, RpcFunction::GspSetSystemInfo, &[1, 2, 3, 4])
+            .send_gsp_rpc(&mut cmdq, RpcFunction::GspRmControl, &[1, 2, 3, 4])
             .unwrap();
         assert_eq!(seq, 1);
         assert_eq!(

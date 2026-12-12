@@ -221,7 +221,8 @@ pub fn encode_registry_table(
     Ok(total_size)
 }
 
-/// Header for `RpcFunction::GspRmAlloc` (`rpc_gsp_rm_alloc_v03_00`).
+/// Exact 32-byte header for `RpcFunction::GspRmAlloc` (`rpc_gsp_rm_alloc_v03_00`,
+/// matching `g_rpc-structures.h` in 620.70.10).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(C)]
 pub struct RmAllocHeader {
@@ -232,10 +233,13 @@ pub struct RmAllocHeader {
     pub status: u32,
     pub params_size: u32,
     pub flags: u32,
+    pub reserved: [u8; 4],
 }
 
+const _: () = assert!(core::mem::size_of::<RmAllocHeader>() == 32);
+
 impl RmAllocHeader {
-    pub const SIZE: usize = 28;
+    pub const SIZE: usize = 32;
 
     pub fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<()> {
         writer.write_u32_le(self.h_client)?;
@@ -244,23 +248,35 @@ impl RmAllocHeader {
         writer.write_u32_le(self.h_class)?;
         writer.write_u32_le(self.status)?;
         writer.write_u32_le(self.params_size)?;
-        writer.write_u32_le(self.flags)
+        writer.write_u32_le(self.flags)?;
+        writer.write_bytes(&self.reserved)
     }
 
     pub fn decode(view: &mut ByteView<'_>) -> Result<Self> {
+        let h_client = view.read_u32_le()?;
+        let h_parent = view.read_u32_le()?;
+        let h_object = view.read_u32_le()?;
+        let h_class = view.read_u32_le()?;
+        let status = view.read_u32_le()?;
+        let params_size = view.read_u32_le()?;
+        let flags = view.read_u32_le()?;
+        let mut reserved = [0u8; 4];
+        reserved.copy_from_slice(view.read_bytes(4)?);
         Ok(Self {
-            h_client: view.read_u32_le()?,
-            h_parent: view.read_u32_le()?,
-            h_object: view.read_u32_le()?,
-            h_class: view.read_u32_le()?,
-            status: view.read_u32_le()?,
-            params_size: view.read_u32_le()?,
-            flags: view.read_u32_le()?,
+            h_client,
+            h_parent,
+            h_object,
+            h_class,
+            status,
+            params_size,
+            flags,
+            reserved,
         })
     }
 }
 
-/// Header for `RpcFunction::GspRmControl` (`rpc_gsp_rm_control_v03_00`).
+/// Exact 40-byte header for `RpcFunction::GspRmControl` (`rpc_gsp_rm_control_v03_00`,
+/// matching `g_rpc-structures.h` in 620.70.10).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(C)]
 pub struct RmControlHeader {
@@ -269,11 +285,16 @@ pub struct RmControlHeader {
     pub cmd: u32,
     pub status: u32,
     pub params_size: u32,
-    pub flags: u32,
+    pub rmapi_rpc_flags: u32,
+    pub rmctrl_flags: u32,
+    pub rmctrl_access_right: u32,
+    pub reserved0: u64,
 }
 
+const _: () = assert!(core::mem::size_of::<RmControlHeader>() == 40);
+
 impl RmControlHeader {
-    pub const SIZE: usize = 24;
+    pub const SIZE: usize = 40;
 
     pub fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<()> {
         writer.write_u32_le(self.h_client)?;
@@ -281,7 +302,10 @@ impl RmControlHeader {
         writer.write_u32_le(self.cmd)?;
         writer.write_u32_le(self.status)?;
         writer.write_u32_le(self.params_size)?;
-        writer.write_u32_le(self.flags)
+        writer.write_u32_le(self.rmapi_rpc_flags)?;
+        writer.write_u32_le(self.rmctrl_flags)?;
+        writer.write_u32_le(self.rmctrl_access_right)?;
+        writer.write_u64_le(self.reserved0)
     }
 
     pub fn decode(view: &mut ByteView<'_>) -> Result<Self> {
@@ -291,7 +315,10 @@ impl RmControlHeader {
             cmd: view.read_u32_le()?,
             status: view.read_u32_le()?,
             params_size: view.read_u32_le()?,
-            flags: view.read_u32_le()?,
+            rmapi_rpc_flags: view.read_u32_le()?,
+            rmctrl_flags: view.read_u32_le()?,
+            rmctrl_access_right: view.read_u32_le()?,
+            reserved0: view.read_u64_le()?,
         })
     }
 }
@@ -394,6 +421,7 @@ mod tests {
             status: 0,
             params_size: 64,
             flags: 0,
+            reserved: [0; 4],
         };
         let mut abuf = [0u8; RmAllocHeader::SIZE];
         alloc.encode(&mut ByteWriter::new(&mut abuf)).unwrap();
@@ -408,7 +436,10 @@ mod tests {
             cmd: 0x2080_0101,
             status: 0,
             params_size: 16,
-            flags: 0,
+            rmapi_rpc_flags: 0,
+            rmctrl_flags: 0,
+            rmctrl_access_right: 0,
+            reserved0: 0,
         };
         let mut cbuf = [0u8; RmControlHeader::SIZE];
         ctrl.encode(&mut ByteWriter::new(&mut cbuf)).unwrap();

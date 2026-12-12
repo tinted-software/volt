@@ -25,11 +25,18 @@
 #define VOLT_META_TOTAL_BYTES (107 * 4096)
 /* MSGQ v2.0 max multi-element staging buffer (queueElementSizeMax = 64 KiB) */
 #define VOLT_ELEM_BUF_BYTES (64 * 1024)
+/* 8 KiB scratch for RM control RPC header + param payloads (zero stack arrays) */
+#define VOLT_RPC_SCRATCH_BYTES (8 * 1024)
 #define VOLT_FB_REGION_MAX 16
+#define VOLT_MAX_FIFO_ENGINES 32
 
 static bool boot_gsp;
 module_param(boot_gsp, bool, 0444);
 MODULE_PARM_DESC(boot_gsp, "Program Hopper/Blackwell FMC BootROM regs and start GSP RISC-V core (default: false)");
+
+static bool probe_controls = true;
+module_param(probe_controls, bool, 0444);
+MODULE_PARM_DESC(probe_controls, "Run post-GSP_INIT R620 RM subdevice controls (engines, GR0 buffers, display, telemetry) (default: true)");
 
 static char *gsp_fw_path = "nvidia/gb207/gsp/gsp-570.144.bin";
 module_param(gsp_fw_path, charp, 0444);
@@ -194,6 +201,67 @@ struct volt_gsp_init_summary {
 	struct volt_gsp_static_config static_cfg;
 };
 
+struct volt_display_static_info {
+	u32 fe_hw_sys_cap;
+	u32 window_present_mask;
+	u32 num_heads;
+	u32 i2c_port;
+	u32 internal_disp_active_mask;
+	u32 edp_mask;
+	u32 num_disp_channels;
+	u8 external_mux_supported;
+	u8 internal_mux_supported;
+	u8 _pad[2];
+};
+
+struct volt_gr0_buffer_sizes {
+	u32 main_size;
+	u32 main_align;
+	u32 pm_size;
+	u32 patch_size;
+	u32 bundle_cb_size;
+	u32 pagepool_size;
+	u32 attrib_cb_size;
+	u32 rtv_cb_size;
+	u32 fecs_event_size;
+	u32 _pad;
+};
+
+struct volt_fifo_engine_entry {
+	u32 rm_engine_type;
+	u32 runlist;
+	u32 runlist_pri_base;
+	u32 chram_pri_base;
+	u32 is_host_driven;
+	u32 num_pbdmas;
+	u32 pbdma_ids[2];
+	u8 engine_name[16];
+};
+
+struct volt_rm_probe_summary {
+	u32 pstate_status;
+	u32 pstate;
+	u32 ce_db_status;
+	u32 stubbed_ce_mask;
+	u32 disp_status;
+	u32 gr_buf_status;
+	u32 fifo_status;
+	u32 num_engines;
+	u32 therm_status;
+	u32 therm_sensors;
+	s32 temp_millic;
+	u32 clk_status;
+	u32 gpc_mhz;
+	u32 mem_mhz;
+	u8 pstate_valid;
+	u8 temp_valid;
+	u8 clk_valid;
+	u8 _pad;
+	struct volt_display_static_info disp;
+	struct volt_gr0_buffer_sizes gr0;
+	struct volt_fifo_engine_entry engines[VOLT_MAX_FIFO_ENGINES];
+};
+
 struct volt_fmc_boot_result {
 	u32 br_retcode;
 	u32 mailbox0;
@@ -248,6 +316,15 @@ extern int volt_nv_linux_gsp_suspend(const struct volt_linux_hal_ops *ops,
 				     size_t elem_buf_bytes,
 				     struct volt_gsp_init_summary *state,
 				     u32 timeout_ms);
+extern int volt_nv_linux_probe_rm_controls(const struct volt_linux_hal_ops *ops,
+					   u8 *shared_q_cpu,
+					   size_t shared_q_bytes,
+					   u8 *elem_buf,
+					   size_t elem_buf_bytes,
+					   u8 *rpc_scratch,
+					   size_t rpc_scratch_bytes,
+					   struct volt_gsp_init_summary *state,
+					   struct volt_rm_probe_summary *out);
 extern int volt_nv_linux_build_radix3_sg(u8 *table_cpu,
 					 size_t table_bytes,
 					 u64 table_dma,
@@ -317,10 +394,12 @@ struct volt_nv_priv {
 	size_t bd_radix3_bytes;
 	u64 bd_size;
 
-	/* 64 KiB heap staging buffer for multi-element MSGQ v2.0 records */
+	/* 64 KiB heap staging buffer for multi-element MSGQ v2.0 records + 8 KiB RM RPC scratch */
 	u8 *elem_buf;
+	u8 *rpc_scratch;
 	struct volt_linux_hal_ops hal_ops;
 	struct volt_gsp_init_summary init_sum;
+	struct volt_rm_probe_summary rm_probe;
 	bool gsp_running;
 };
 
@@ -329,6 +408,10 @@ static void volt_free_gsp_dma(struct volt_nv_priv *priv)
 	struct device *dev = &priv->pdev->dev;
 	size_t i;
 
+	if (priv->rpc_scratch) {
+		vfree(priv->rpc_scratch);
+		priv->rpc_scratch = NULL;
+	}
 	if (priv->elem_buf) {
 		vfree(priv->elem_buf);
 		priv->elem_buf = NULL;
@@ -573,7 +656,8 @@ static int volt_stage_and_boot_gb20x(struct volt_nv_priv *priv,
 	priv->cmdq_cpu = dma_alloc_coherent(dev, priv->cmdq_bytes, &priv->cmdq_dma, GFP_KERNEL);
 	priv->meta_cpu = dma_alloc_coherent(dev, VOLT_META_TOTAL_BYTES, &priv->meta_dma, GFP_KERNEL);
 	priv->elem_buf = vzalloc(VOLT_ELEM_BUF_BYTES);
-	if (!priv->bl_cpu || !priv->fmc_cpu || !priv->sig_cpu || !priv->cmdq_cpu || !priv->meta_cpu || !priv->elem_buf) {
+	priv->rpc_scratch = vzalloc(VOLT_RPC_SCRATCH_BYTES);
+	if (!priv->bl_cpu || !priv->fmc_cpu || !priv->sig_cpu || !priv->cmdq_cpu || !priv->meta_cpu || !priv->elem_buf || !priv->rpc_scratch) {
 		ret = -ENOMEM;
 		goto out_err;
 	}
@@ -772,6 +856,59 @@ static int volt_stage_and_boot_gb20x(struct volt_nv_priv *priv,
 					 sc->vbios_oem_revision & 0xff,
 					 sc->sku_board_id,
 					 (unsigned long long)sc->pdi);
+
+				if (probe_controls) {
+					int pret;
+					u32 ei;
+					const struct volt_rm_probe_summary *rp = &priv->rm_probe;
+
+					memset(&priv->rm_probe, 0, sizeof(priv->rm_probe));
+					pret = volt_nv_linux_probe_rm_controls(
+						ops,
+						priv->cmdq_cpu, priv->cmdq_bytes,
+						priv->elem_buf, VOLT_ELEM_BUF_BYTES,
+						priv->rpc_scratch, VOLT_RPC_SCRATCH_BYTES,
+						&priv->init_sum, &priv->rm_probe);
+					dev_info(dev,
+						 "volt_nv: RM controls probe (ret=%d): pstate=P%u(ok=%u,st=0x%x) temp=%d.%01dC(ok=%u,sensors=%u,st=0x%x) clk=[gpc=%u,mem=%u]MHz(mask=%u,st=0x%x) ce_stub=0x%x(st=0x%x)\n",
+						 pret,
+						 rp->pstate, rp->pstate_valid, rp->pstate_status,
+						 rp->temp_millic / 1000,
+						 (rp->temp_millic >= 0 ? rp->temp_millic : -rp->temp_millic) % 1000 / 100,
+						 rp->temp_valid, rp->therm_sensors, rp->therm_status,
+						 rp->gpc_mhz, rp->mem_mhz, rp->clk_valid, rp->clk_status,
+						 rp->stubbed_ce_mask, rp->ce_db_status);
+					dev_info(dev,
+						 "volt_nv: RM display(st=0x%x): heads=%u winMask=0x%x feCap=0x%x edpMask=0x%x dispCh=%u mux=[ext=%u,int=%u]\n",
+						 rp->disp_status,
+						 rp->disp.num_heads, rp->disp.window_present_mask,
+						 rp->disp.fe_hw_sys_cap, rp->disp.edp_mask,
+						 rp->disp.num_disp_channels,
+						 rp->disp.external_mux_supported,
+						 rp->disp.internal_mux_supported);
+					dev_info(dev,
+						 "volt_nv: RM GR0 buffers(st=0x%x): main=%u(align=%u) pm=%u patch=%u bundle=%u pagepool=%u attrib=%u rtv=%u fecs=%u\n",
+						 rp->gr_buf_status,
+						 rp->gr0.main_size, rp->gr0.main_align,
+						 rp->gr0.pm_size, rp->gr0.patch_size,
+						 rp->gr0.bundle_cb_size, rp->gr0.pagepool_size,
+						 rp->gr0.attrib_cb_size, rp->gr0.rtv_cb_size,
+						 rp->gr0.fecs_event_size);
+					dev_info(dev,
+						 "volt_nv: RM FIFO engines(st=0x%x): count=%u\n",
+						 rp->fifo_status, rp->num_engines);
+					for (ei = 0; ei < rp->num_engines && ei < VOLT_MAX_FIFO_ENGINES; ei++) {
+						const struct volt_fifo_engine_entry *e = &rp->engines[ei];
+
+						dev_info(dev,
+							 "volt_nv:   eng[%02u] name=\"%.15s\" rmType=%u runlist=%u rlPri=0x%x chram=0x%x host=%u pbdma=%u[%u,%u]\n",
+							 ei, (const char *)e->engine_name,
+							 e->rm_engine_type, e->runlist,
+							 e->runlist_pri_base, e->chram_pri_base,
+							 e->is_host_driven, e->num_pbdmas,
+							 e->pbdma_ids[0], e->pbdma_ids[1]);
+					}
+				}
 			} else {
 				const u64 *lrm = (const u64 *)(priv->meta_cpu + 0x24000);
 				u64 prm = put_rm;

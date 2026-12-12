@@ -338,8 +338,8 @@ mod tests {
 
         // Push 2 single-page RPCs, pop them, then push a multi-page RPC that wraps across page 3 -> 0.
         let p1 = b"gsp-system-info";
-        assert_eq!(q.push_rpc(RpcFunction::GspSetSystemInfo, 1, p1).unwrap(), 1);
-        assert_eq!(q.push_rpc(RpcFunction::SetRegistry, 2, b"reg").unwrap(), 2);
+        assert_eq!(q.push_rpc(RpcFunction::GspRmControl, 1, p1).unwrap(), 1);
+        assert_eq!(q.push_rpc(RpcFunction::AllocRoot, 2, b"reg").unwrap(), 2);
 
         let mut out = [0u8; 6000];
         let (h1, l1) = q.pop_rpc(&mut out).unwrap().unwrap();

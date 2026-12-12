@@ -1503,6 +1503,436 @@ pub unsafe extern "C" fn volt_nv_linux_gsp_suspend(
     res
 }
 
+/// Summary of post-`GSP_INIT` R620 subdevice RM control probes (`volt_nv_linux_probe_rm_controls`).
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+pub struct VoltRmProbeSummary {
+    pub pstate_status: u32,
+    pub pstate: u32,
+    pub ce_db_status: u32,
+    pub stubbed_ce_mask: u32,
+    pub disp_status: u32,
+    pub gr_buf_status: u32,
+    pub fifo_status: u32,
+    pub num_engines: u32,
+    pub therm_status: u32,
+    pub therm_sensors: u32,
+    pub temp_millic: i32,
+    pub clk_status: u32,
+    pub gpc_mhz: u32,
+    pub mem_mhz: u32,
+    pub pstate_valid: u8,
+    pub temp_valid: u8,
+    pub clk_valid: u8,
+    pub _pad: u8,
+    pub disp: volt_nv_gsp::rmapi::DisplayStaticInfo,
+    pub gr0: volt_nv_gsp::rmapi::Gr0BufferSizes,
+    pub engines: [volt_nv_gsp::rmapi::FifoEngineEntry; volt_nv_gsp::rmapi::MAX_FIFO_ENGINES],
+}
+
+/// Executes post-`GSP_INIT` R620 RM subdevice controls (`PERF_GET_CURRENT_PSTATE`,
+/// `CE_UPDATE_CLASS_DB`, `INTERNAL_DISPLAY_GET_STATIC_INFO`,
+/// `INTERNAL_STATIC_KGR_GET_CONTEXT_BUFFERS_INFO`, `FIFO_GET_DEVICE_INFO_TABLE`,
+/// `THERMAL_SYSTEM_EXECUTE_V2` / `THERMAL_CHANNEL_GET_INFO`+`GET_STATUS`, and
+/// `CLK_GET_INFO_V2`) over `MsgqV2`, updating `state`'s live queue pointers and `rpc_seq`.
+///
+/// # Safety
+/// All pointers must be valid for their respective sizes (`elem_buf >= 64 KiB`, `rpc_scratch >= 8 KiB`).
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn volt_nv_linux_probe_rm_controls(
+    ops: *const VoltLinuxHalOps,
+    shared_q_cpu: *mut u8,
+    shared_q_bytes: usize,
+    elem_buf: *mut u8,
+    elem_buf_bytes: usize,
+    rpc_scratch: *mut u8,
+    rpc_scratch_bytes: usize,
+    state: *mut VoltGspInitSummary,
+    out: *mut VoltRmProbeSummary,
+) -> i32 {
+    use volt_nv_gsp::msgq::*;
+    use volt_nv_gsp::rmapi::*;
+
+    if ops.is_null()
+        || shared_q_cpu.is_null()
+        || elem_buf.is_null()
+        || rpc_scratch.is_null()
+        || state.is_null()
+        || out.is_null()
+    {
+        return -22;
+    }
+    const CMD_PAGES: usize = 64;
+    const STAT_PAGES: usize = 128;
+    const CMDQ_OFF: usize = 4096;
+    const CMDQ_LEN: usize = CMD_PAGES * 4096;
+    const STATQ_OFF: usize = CMDQ_OFF + CMDQ_LEN;
+    const STATQ_LEN: usize = STAT_PAGES * 4096;
+    if shared_q_bytes < STATQ_OFF + STATQ_LEN
+        || elem_buf_bytes < ELEMENT_SIZE_MAX as usize
+        || rpc_scratch_bytes < 8192
+    {
+        return -22;
+    }
+
+    // SAFETY: Checked non-null and lengths above.
+    let ops_val = unsafe { *ops };
+    let hal = LinuxHal::new(ops_val);
+    let shared_q = unsafe { core::slice::from_raw_parts_mut(shared_q_cpu, shared_q_bytes) };
+    let staging = unsafe { core::slice::from_raw_parts_mut(elem_buf, ELEMENT_SIZE_MAX as usize) };
+    let scratch = unsafe { core::slice::from_raw_parts_mut(rpc_scratch, 8192) };
+    let (rpc_buf, param_buf) = scratch.split_at_mut(4096);
+    let st = unsafe { &mut *state };
+    let out_ref = unsafe { &mut *out };
+
+    // Zero output fields in place (no large stack struct).
+    out_ref.pstate_status = 0xFFFF;
+    out_ref.pstate = 0;
+    out_ref.ce_db_status = 0xFFFF;
+    out_ref.stubbed_ce_mask = 0;
+    out_ref.disp_status = 0xFFFF;
+    out_ref.gr_buf_status = 0xFFFF;
+    out_ref.fifo_status = 0xFFFF;
+    out_ref.num_engines = 0;
+    out_ref.therm_status = 0xFFFF;
+    out_ref.therm_sensors = 0;
+    out_ref.temp_millic = 0;
+    out_ref.clk_status = 0xFFFF;
+    out_ref.gpc_mhz = 0;
+    out_ref.mem_mhz = 0;
+    out_ref.pstate_valid = 0;
+    out_ref.temp_valid = 0;
+    out_ref.clk_valid = 0;
+    out_ref._pad = 0;
+    out_ref.disp = DisplayStaticInfo::default();
+    out_ref.gr0 = Gr0BufferSizes::default();
+    for e in &mut out_ref.engines {
+        *e = FifoEngineEntry::default();
+    }
+
+    let mut mq = MsgqV2::new();
+    let tx_hdr = MsgqTxHeaderV2::new(CMDQ_LEN as u32, ELEMENT_SIZE_MIN, ELEMENT_SIZE_MIN);
+    let mut regs = MmioMsgqRegs(hal.bar0());
+    let live_tx_tail = regs.read(gsp_queue_tail(0));
+    if mq.tx_attach(
+        tx_hdr,
+        gsp_queue_head(0),
+        gsp_queue_tail(0),
+        st.cmdq_write_ptr,
+        live_tx_tail,
+    ) != 0
+    {
+        return -22;
+    }
+
+    let mut hdr_bytes = [0u8; MsgqTxHeaderV2::SIZE];
+    unsafe {
+        let src = shared_q.as_ptr().add(STATQ_OFF);
+        for (i, b) in hdr_bytes.iter_mut().enumerate() {
+            *b = core::ptr::read_volatile(src.add(i));
+        }
+    }
+    let Ok(their) = MsgqTxHeaderV2::decode(&mut volt_core::ByteView::new(&hdr_bytes)) else {
+        return -5;
+    };
+    if mq.rx_attach(
+        &their,
+        STATQ_LEN as u32,
+        ELEMENT_SIZE_MIN,
+        gsp_msgq_head(0),
+        gsp_msgq_tail(0),
+        st.msgq_read_ptr,
+    ) != 0
+    {
+        return -5;
+    }
+
+    let mut mem = SharedQueueMem {
+        shared_q,
+        cmdq_off: CMDQ_OFF,
+        cmdq_len: CMDQ_LEN,
+        statq_off: STATQ_OFF,
+        statq_len: STATQ_LEN,
+    };
+    let mut client = GspRmClient::new(mq, st.rpc_seq);
+    let h_client = st.static_cfg.internal_client;
+    let h_subdev = st.static_cfg.internal_subdevice;
+    const TIMEOUT_MS: u32 = 2000;
+
+    // 1. NV2080_CTRL_CMD_PERF_GET_CURRENT_PSTATE (0x2080_2068, 4 B)
+    {
+        let p = &mut param_buf[..ctrl::LEN_PERF_GET_CURRENT_PSTATE];
+        for b in p.iter_mut() {
+            *b = 0;
+        }
+        if let Ok((rm_st, copied)) = client.rm_control(
+            &mut regs,
+            &mut mem,
+            hal.clock(),
+            staging,
+            rpc_buf,
+            h_client,
+            h_subdev,
+            ctrl::PERF_GET_CURRENT_PSTATE,
+            p,
+            TIMEOUT_MS,
+        ) {
+            out_ref.pstate_status = rm_st;
+            if rm_st == 0 && copied >= 4 {
+                let mask = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
+                if let Some(ps) = decode_current_pstate(mask) {
+                    out_ref.pstate = ps;
+                    out_ref.pstate_valid = 1;
+                }
+            }
+        }
+    }
+
+    // 2. NV2080_CTRL_CMD_CE_UPDATE_CLASS_DB (0x2080_2a06, 4 B)
+    {
+        let p = &mut param_buf[..ctrl::LEN_CE_UPDATE_CLASS_DB];
+        for b in p.iter_mut() {
+            *b = 0;
+        }
+        if let Ok((rm_st, copied)) = client.rm_control(
+            &mut regs,
+            &mut mem,
+            hal.clock(),
+            staging,
+            rpc_buf,
+            h_client,
+            h_subdev,
+            ctrl::CE_UPDATE_CLASS_DB,
+            p,
+            TIMEOUT_MS,
+        ) {
+            out_ref.ce_db_status = rm_st;
+            if rm_st == 0 && copied >= 4 {
+                out_ref.stubbed_ce_mask = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
+            }
+        }
+    }
+
+    // 3. NV2080_CTRL_CMD_INTERNAL_DISPLAY_GET_STATIC_INFO (0x2080_0a01, 32 B)
+    {
+        let p = &mut param_buf[..ctrl::LEN_INTERNAL_DISPLAY_GET_STATIC_INFO];
+        for b in p.iter_mut() {
+            *b = 0;
+        }
+        if let Ok((rm_st, copied)) = client.rm_control(
+            &mut regs,
+            &mut mem,
+            hal.clock(),
+            staging,
+            rpc_buf,
+            h_client,
+            h_subdev,
+            ctrl::INTERNAL_DISPLAY_GET_STATIC_INFO,
+            p,
+            TIMEOUT_MS,
+        ) {
+            out_ref.disp_status = rm_st;
+            if rm_st == 0 && copied >= ctrl::LEN_INTERNAL_DISPLAY_GET_STATIC_INFO {
+                if let Ok(d) = decode_display_static_info(p) {
+                    out_ref.disp = d;
+                }
+            }
+        }
+    }
+
+    // 4. NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_CONTEXT_BUFFERS_INFO (0x2080_0a32, 0x680 B)
+    {
+        let p = &mut param_buf[..ctrl::LEN_INTERNAL_STATIC_KGR_GET_CONTEXT_BUFFERS_INFO];
+        for b in p.iter_mut() {
+            *b = 0;
+        }
+        if let Ok((rm_st, copied)) = client.rm_control(
+            &mut regs,
+            &mut mem,
+            hal.clock(),
+            staging,
+            rpc_buf,
+            h_client,
+            h_subdev,
+            ctrl::INTERNAL_STATIC_KGR_GET_CONTEXT_BUFFERS_INFO,
+            p,
+            TIMEOUT_MS,
+        ) {
+            out_ref.gr_buf_status = rm_st;
+            if rm_st == 0 && copied >= 0x1A * 8 {
+                if let Ok(gr0) = decode_gr0_context_buffers(p) {
+                    out_ref.gr0 = gr0;
+                }
+            }
+        }
+    }
+
+    // 5. NV2080_CTRL_CMD_FIFO_GET_DEVICE_INFO_TABLE (0x2080_1112, 0xD8C B, paginated)
+    {
+        let mut base_index = 0u32;
+        let mut total_engines = 0usize;
+        for _ in 0..4 {
+            let p = &mut param_buf[..ctrl::LEN_FIFO_GET_DEVICE_INFO_TABLE];
+            for b in p.iter_mut() {
+                *b = 0;
+            }
+            let b_le = base_index.to_le_bytes();
+            p[0] = b_le[0];
+            p[1] = b_le[1];
+            p[2] = b_le[2];
+            p[3] = b_le[3];
+            match client.rm_control(
+                &mut regs,
+                &mut mem,
+                hal.clock(),
+                staging,
+                rpc_buf,
+                h_client,
+                h_subdev,
+                ctrl::FIFO_GET_DEVICE_INFO_TABLE,
+                p,
+                TIMEOUT_MS,
+            ) {
+                Ok((rm_st, copied)) => {
+                    out_ref.fifo_status = rm_st;
+                    if rm_st != 0 || copied < ctrl::LEN_FIFO_GET_DEVICE_INFO_TABLE {
+                        break;
+                    }
+                    let Ok((n, b_more)) =
+                        decode_fifo_device_info_page(p, &mut out_ref.engines, total_engines)
+                    else {
+                        break;
+                    };
+                    total_engines += n;
+                    if !b_more || n == 0 || total_engines >= MAX_FIFO_ENGINES {
+                        break;
+                    }
+                    base_index += ctrl::FIFO_DEVICE_INFO_MAX_ENTRIES as u32;
+                }
+                Err(_) => break,
+            }
+        }
+        out_ref.num_engines = total_engines as u32;
+    }
+
+    // 6. GPU temperature: try public SDK THERMAL_SYSTEM_EXECUTE_V2 (0x2080_0513),
+    //    then fallback to THERMAL_CHANNEL_GET_INFO/GET_STATUS (0x2080_853a / 0x2080_853b).
+    {
+        let p = &mut param_buf[..ctrl::LEN_THERMAL_SYSTEM_EXECUTE_V2];
+        if encode_thermal_system_read_req(p, 0).is_ok() {
+            if let Ok((rm_st, copied)) = client.rm_control(
+                &mut regs,
+                &mut mem,
+                hal.clock(),
+                staging,
+                rpc_buf,
+                h_client,
+                h_subdev,
+                ctrl::THERMAL_SYSTEM_EXECUTE_V2,
+                p,
+                TIMEOUT_MS,
+            ) {
+                out_ref.therm_status = rm_st;
+                if rm_st == 0 && copied >= ctrl::LEN_THERMAL_SYSTEM_EXECUTE_V2 {
+                    let (sensors, temp_opt) = decode_thermal_system_read(p);
+                    out_ref.therm_sensors = sensors;
+                    if let Some(mc) = temp_opt {
+                        out_ref.temp_millic = mc;
+                        out_ref.temp_valid = 1;
+                    }
+                }
+            }
+        }
+        if out_ref.temp_valid == 0 {
+            let p_info = &mut param_buf[..ctrl::LEN_THERMAL_CHANNEL_GET_INFO];
+            for b in p_info.iter_mut() {
+                *b = 0;
+            }
+            if let Ok((0, copied)) = client.rm_control(
+                &mut regs,
+                &mut mem,
+                hal.clock(),
+                staging,
+                rpc_buf,
+                h_client,
+                h_subdev,
+                ctrl::THERMAL_CHANNEL_GET_INFO,
+                p_info,
+                TIMEOUT_MS,
+            ) {
+                if copied >= 0x28 {
+                    if let Some(ch) = parse_thermal_channel_info(p_info) {
+                        let p_st = &mut param_buf[..ctrl::LEN_THERMAL_CHANNEL_GET_STATUS];
+                        if encode_thermal_channel_status_req(p_st, ch).is_ok() {
+                            if let Ok((rm_st, c2)) = client.rm_control(
+                                &mut regs,
+                                &mut mem,
+                                hal.clock(),
+                                staging,
+                                rpc_buf,
+                                h_client,
+                                h_subdev,
+                                ctrl::THERMAL_CHANNEL_GET_STATUS,
+                                p_st,
+                                TIMEOUT_MS,
+                            ) {
+                                out_ref.therm_status = rm_st;
+                                if rm_st == 0 && c2 >= ctrl::LEN_THERMAL_CHANNEL_GET_STATUS {
+                                    if let Some(mc) = decode_thermal_channel_status_mc(p_st, ch) {
+                                        out_ref.temp_millic = mc;
+                                        out_ref.temp_valid = 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 7. Clocks: CLK_GET_INFO_V2 (0x2080_9004, 1544 B)
+    {
+        let p = &mut param_buf[..ctrl::LEN_CLK_GET_INFO_V2];
+        if encode_clk_get_info_v2_req(p).is_ok() {
+            if let Ok((rm_st, copied)) = client.rm_control(
+                &mut regs,
+                &mut mem,
+                hal.clock(),
+                staging,
+                rpc_buf,
+                h_client,
+                h_subdev,
+                ctrl::CLK_GET_INFO_V2,
+                p,
+                TIMEOUT_MS,
+            ) {
+                out_ref.clk_status = rm_st;
+                if rm_st == 0 && copied >= ctrl::LEN_CLK_GET_INFO_V2 {
+                    let (gpc, mem_clk) = decode_clk_get_info_v2(p);
+                    if let Some(g) = gpc {
+                        out_ref.gpc_mhz = g;
+                        out_ref.clk_valid |= 1;
+                    }
+                    if let Some(m) = mem_clk {
+                        out_ref.mem_mhz = m;
+                        out_ref.clk_valid |= 2;
+                    }
+                }
+            }
+        }
+    }
+
+    // Sync live queue pointers & RPC sequence back to `state` for subsequent RPCs / GSP_SUSPEND.
+    st.cmdq_read_ptr = regs.read(gsp_queue_tail(0));
+    st.cmdq_write_ptr = client.mq.tx_write_ptr();
+    st.msgq_read_ptr = client.mq.rx_read_ptr();
+    st.msgq_write_ptr = regs.read(gsp_msgq_head(0));
+    st.rpc_seq = client.next_seq;
+    0
+}
+
 /// Result of programming the Hopper/Blackwell FMC BootROM registers and (optionally)
 /// launching `RISCV_CPUCTL_STARTCPU`.
 #[derive(Debug, Clone, Copy, Default)]
