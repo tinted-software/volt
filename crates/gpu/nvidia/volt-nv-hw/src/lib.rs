@@ -9,6 +9,7 @@
 pub mod chipset;
 pub mod mmu;
 pub mod regs;
+pub mod uapi;
 
 use volt_core::{ByteWriter, Result};
 
@@ -38,36 +39,5 @@ impl PushMethodHeader {
     #[inline]
     pub fn write_to(self, writer: &mut ByteWriter<'_>) -> Result<()> {
         writer.write_u32_le(self.to_u32())
-    }
-}
-
-/// Versioned kernel <-> userspace UAPI ABI structures (zero-copy `#[repr(C)]`).
-pub mod uapi {
-    pub const UAPI_VERSION_MAJOR: u16 = 0;
-    pub const UAPI_VERSION_MINOR: u16 = 1;
-
-    /// Device query payload returned by KMD to UMD.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-    #[repr(C)]
-    pub struct DeviceInfo {
-        pub uapi_major: u16,
-        pub uapi_minor: u16,
-        pub pci_device_id: u16,
-        pub sm_major: u8,
-        pub sm_minor: u8,
-        pub vram_bytes: u64,
-        pub gsp_ready: u8,
-        pub _reserved: [u8; 7],
-    }
-
-    /// Command submission descriptor passed from UMD to KMD.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-    #[repr(C)]
-    pub struct SubmitDesc {
-        pub channel_id: u32,
-        pub flags: u32,
-        pub gpfifo_va: u64,
-        pub gpfifo_entries: u32,
-        pub sync_handle: u32,
     }
 }

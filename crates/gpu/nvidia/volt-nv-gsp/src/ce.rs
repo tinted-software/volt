@@ -238,10 +238,38 @@ pub fn encode_channel_params_r620(out: &mut [u8], p: &ChannelAllocR620) -> Resul
     wr64(out, 0x48, 0)?; // userdOffset[0]
     wr32(out, 0x88, eng)?;
 
-    put_memdesc(out, 0x98, p.inst_vram, INSTANCE_BYTES, ADDR_FBMEM, MEMORY_UNCACHED)?;
-    put_memdesc(out, 0xB0, p.userd_vram, USERD_BYTES, ADDR_FBMEM, MEMORY_UNCACHED)?;
-    put_memdesc(out, 0xC8, p.inst_vram, RAMFC_BYTES, ADDR_FBMEM, MEMORY_UNCACHED)?;
-    put_memdesc(out, 0xE0, p.mthd_dma, p.mthd_size, ADDR_SYSMEM, MEMORY_CACHED)?;
+    put_memdesc(
+        out,
+        0x98,
+        p.inst_vram,
+        INSTANCE_BYTES,
+        ADDR_FBMEM,
+        MEMORY_UNCACHED,
+    )?;
+    put_memdesc(
+        out,
+        0xB0,
+        p.userd_vram,
+        USERD_BYTES,
+        ADDR_FBMEM,
+        MEMORY_UNCACHED,
+    )?;
+    put_memdesc(
+        out,
+        0xC8,
+        p.inst_vram,
+        RAMFC_BYTES,
+        ADDR_FBMEM,
+        MEMORY_UNCACHED,
+    )?;
+    put_memdesc(
+        out,
+        0xE0,
+        p.mthd_dma,
+        p.mthd_size,
+        ADDR_SYSMEM,
+        MEMORY_CACHED,
+    )?;
 
     wr32(out, 0xF8, p.h_phys_channel_group)?;
     let internal_flags = INTERNAL_PRIVILEGE_KERNEL
@@ -346,8 +374,58 @@ pub fn encode_ce_roundtrip_copy_push(
     Ok(n)
 }
 
+/// Encodes a Copy Engine (`0xCAB5`) pushbuffer performing one virtual-addressed DMA copy
+/// (`src_va` -> `dst_va`, `len_bytes`) and releasing a 32-bit completion semaphore with
+/// full `SYS` flush. Returns dwords written (15).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_ce_copy_push(
+    out: &mut [u32],
+    src_va: u64,
+    dst_va: u64,
+    len_bytes: u32,
+    sema_va: u64,
+    sema_payload: u32,
+) -> Result<usize> {
+    if out.len() < 15 {
+        return Err(Error::BufferTooSmall);
+    }
+    let mut n = 0usize;
+    macro_rules! push {
+        ($w:expr) => {{
+            out[n] = $w;
+            n += 1;
+        }};
+    }
+    push!(method_inc(SUBCH_CE, METHOD_SET_OBJECT, 1));
+    push!(CLASS_COPY_GB20X);
+    push!(method_inc(SUBCH_CE, METHOD_OFFSET_IN_UPPER, 4));
+    push!((src_va >> 32) as u32);
+    push!(src_va as u32);
+    push!((dst_va >> 32) as u32);
+    push!(dst_va as u32);
+    push!(method_inc(SUBCH_CE, METHOD_LINE_LENGTH_IN, 1));
+    push!(len_bytes);
+    push!(method_inc(SUBCH_CE, METHOD_SET_SEMAPHORE_A, 3));
+    push!((sema_va >> 32) as u32);
+    push!(sema_va as u32);
+    push!(sema_payload);
+    push!(method_inc(SUBCH_CE, METHOD_LAUNCH_DMA, 1));
+    push!(
+        LAUNCH_DMA_TRANSFER_NON_PIPELINED
+            | LAUNCH_DMA_FLUSH_ENABLE
+            | LAUNCH_DMA_SEMAPHORE_ONE_WORD
+            | LAUNCH_DMA_SRC_PITCH
+            | LAUNCH_DMA_DST_PITCH
+    );
+    Ok(n)
+}
+
 /// Writes the 16-byte `NvNotification` work-submit-token record at `notifier[0x10..0x20]`.
-pub fn write_work_submit_token_notifier(notifier: &mut [u8], time_ns: u64, token: u32) -> Result<()> {
+pub fn write_work_submit_token_notifier(
+    notifier: &mut [u8],
+    time_ns: u64,
+    token: u32,
+) -> Result<()> {
     if notifier.len() < NOTIFIER_TOKEN_OFFSET + 16 {
         return Err(Error::BufferTooSmall);
     }
@@ -389,7 +467,10 @@ mod tests {
             notifier_size: 0x30,
         };
         encode_channel_params_r620(&mut ch_buf, &p).unwrap();
-        assert_eq!(u32::from_le_bytes(ch_buf[0x88..0x8C].try_into().unwrap()), 13);
+        assert_eq!(
+            u32::from_le_bytes(ch_buf[0x88..0x8C].try_into().unwrap()),
+            13
+        );
         assert_eq!(
             u64::from_le_bytes(ch_buf[0x98..0xA0].try_into().unwrap()),
             0x1_E860_0000
@@ -416,7 +497,29 @@ mod tests {
         .unwrap();
         assert_eq!(dwords, 24);
         assert_eq!(pb[1], CLASS_COPY_GB20X);
-        assert_eq!(pb[dwords - 1] & LAUNCH_DMA_SEMAPHORE_ONE_WORD, LAUNCH_DMA_SEMAPHORE_ONE_WORD);
+        assert_eq!(
+            pb[dwords - 1] & LAUNCH_DMA_SEMAPHORE_ONE_WORD,
+            LAUNCH_DMA_SEMAPHORE_ONE_WORD
+        );
+
+        let mut pb1 = [0u32; 16];
+        let n1 = encode_ce_copy_push(
+            &mut pb1,
+            0x1_0000_0000,
+            0x1_0000_4000,
+            4096,
+            0x1_0000_1800,
+            0xC0DE_D04E,
+        )
+        .unwrap();
+        assert_eq!(n1, 15);
+        assert_eq!(pb1[1], CLASS_COPY_GB20X);
+        assert_eq!(pb1[8], 4096);
+        assert_eq!(pb1[12], 0xC0DE_D04E);
+        assert_eq!(
+            pb1[n1 - 1] & LAUNCH_DMA_SEMAPHORE_ONE_WORD,
+            LAUNCH_DMA_SEMAPHORE_ONE_WORD
+        );
 
         let gp = encode_gpfifo_entry(0x0010_0000_0000, dwords as u32);
         assert_eq!(gp[0], 0);

@@ -16,6 +16,7 @@ volt-isa-sass = { workspace = true, features = ["std"] }
 volt-shader = { workspace = true, features = ["std"] }
 volt-emu = { workspace = true, features = ["std"] }
 volt-emu-user = { workspace = true, features = ["std"] }
+volt-nv-hw = { workspace = true }
 
 [lints]
 workspace = true

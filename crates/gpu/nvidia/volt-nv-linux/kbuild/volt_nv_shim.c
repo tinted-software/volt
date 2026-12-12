@@ -10,7 +10,11 @@
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
 #include <linux/firmware.h>
+#include <linux/fs.h>
 #include <linux/io.h>
+#include <linux/miscdevice.h>
+#include <linux/mutex.h>
+#include <linux/uaccess.h>
 #include <linux/ktime.h>
 #include <linux/mm.h>
 #include <linux/module.h>
@@ -308,6 +312,143 @@ struct volt_ce_dma_result {
 	u8 _pad[3];
 };
 
+/* ---- /dev/volt_nv UAPI (mirrors volt-nv-hw/src/uapi.rs, keep in sync) ---- */
+#define VOLT_NV_UAPI_MAJOR 1
+#define VOLT_NV_UAPI_MINOR 0
+#define VOLT_MEM_FLAG_VRAM 1U
+#define VOLT_MEM_FLAG_SYSMEM 2U
+#define VOLT_MEM_FLAG_CACHED 4U
+#define VOLT_MEM_FLAG_ZEROED 8U
+#define VOLT_TELEM_VALID_PSTATE (1U << 0)
+#define VOLT_TELEM_VALID_TEMP (1U << 1)
+#define VOLT_TELEM_VALID_GPC_CLK (1U << 2)
+#define VOLT_TELEM_VALID_MEM_CLK (1U << 3)
+
+struct volt_uapi_query_device {
+	u16 uapi_major;
+	u16 uapi_minor;
+	u16 pci_vendor_id;
+	u16 pci_device_id;
+	u16 pci_sub_vendor_id;
+	u16 pci_sub_device_id;
+	u8 pci_revision;
+	u8 arch_id;
+	u8 impl_id;
+	u8 gsp_ready;
+	u64 vram_bytes;
+	u64 bar0_bytes;
+	u64 bar1_bytes;
+	u32 gsp_rm_version;
+	u8 gpu_name[64];
+	u64 fb_heap_base;
+	u64 fb_heap_limit;
+	u64 _reserved[4];
+};
+
+struct volt_uapi_telemetry {
+	u32 valid_mask;
+	u32 pstate;
+	s32 temp_millic;
+	u32 gpc_mhz;
+	u32 mem_mhz;
+	u32 gpu_util_pct;
+	u32 mem_util_pct;
+	u32 power_mw;
+	u32 voltage_mv;
+	u32 _reserved[7];
+};
+
+struct volt_uapi_mem_alloc {
+	u32 flags;
+	u32 _pad0;
+	u64 size;
+	u64 align;
+	u32 handle;
+	u32 _pad1;
+	u64 gpu_va;
+	u64 dma_addr;
+	u64 mmap_offset;
+	u64 _reserved[2];
+};
+
+struct volt_uapi_mem_free {
+	u32 handle;
+	u32 _pad;
+};
+
+struct volt_uapi_ce_copy {
+	u32 src_handle;
+	u32 dst_handle;
+	u32 src_offset;
+	u32 dst_offset;
+	u32 size;
+	u32 timeout_ms;
+	u32 status;
+	u32 elapsed_us;
+	u32 fence_value;
+	u32 _pad;
+};
+
+struct volt_ce_copy_result {
+	u32 step;
+	u32 rm_status;
+	u32 work_submit_token;
+	u32 sema_value;
+	u32 free_status;
+	u32 elapsed_us;
+};
+
+_Static_assert(sizeof(struct volt_uapi_query_device) == 160, "query size");
+_Static_assert(sizeof(struct volt_uapi_telemetry) == 64, "telemetry size");
+_Static_assert(sizeof(struct volt_uapi_mem_alloc) == 72, "mem_alloc size");
+_Static_assert(sizeof(struct volt_uapi_mem_free) == 8, "mem_free size");
+_Static_assert(sizeof(struct volt_uapi_ce_copy) == 40, "ce_copy size");
+_Static_assert(sizeof(struct volt_ce_copy_result) == 24, "ce_copy_result size");
+
+#define VOLT_NV_IOCTL_QUERY_DEVICE _IOWR('V', 0, struct volt_uapi_query_device)
+#define VOLT_NV_IOCTL_TELEMETRY _IOWR('V', 1, struct volt_uapi_telemetry)
+#define VOLT_NV_IOCTL_MEM_ALLOC _IOWR('V', 2, struct volt_uapi_mem_alloc)
+#define VOLT_NV_IOCTL_MEM_FREE _IOW('V', 3, struct volt_uapi_mem_free)
+#define VOLT_NV_IOCTL_CE_COPY _IOWR('V', 4, struct volt_uapi_ce_copy)
+
+#define VOLT_MAX_ALLOCS 64
+
+struct volt_uapi_alloc {
+	bool used;
+	bool is_vram;
+	struct file *owner;
+	u64 size;	 /* page-rounded */
+	u64 dma_addr; /* sysmem DMA addr, or VRAM fb_pa */
+	void *cpu;	  /* sysmem only */
+};
+
+extern int volt_nv_linux_query_telemetry(const struct volt_linux_hal_ops *ops,
+					 u8 *shared_q_cpu,
+					 size_t shared_q_bytes,
+					 u8 *elem_buf,
+					 size_t elem_buf_bytes,
+					 u8 *rpc_scratch,
+					 size_t rpc_scratch_bytes,
+					 struct volt_gsp_init_summary *state,
+					 struct volt_rm_probe_summary *out);
+extern int volt_nv_linux_vram_pool_alloc(const struct volt_linux_hal_ops *ops,
+					 struct volt_vram_pool *pool,
+					 u64 size, u64 align, u64 *out_pa);
+extern int volt_nv_linux_vram_pool_free(struct volt_vram_pool *pool, u64 pa, u64 size);
+extern int volt_nv_linux_ce_copy(const struct volt_linux_hal_ops *ops,
+				 void (*doorbell_ring)(void *ctx, u32 token),
+				 void *doorbell_ctx, u8 *shared_q_cpu,
+				 size_t shared_q_bytes, u8 *elem_buf,
+				 size_t elem_buf_bytes, u8 *rpc_scratch,
+				 size_t rpc_scratch_bytes, u8 *ce_buf_cpu,
+				 u64 ce_buf_dma, size_t ce_buf_bytes, u32 ce_index,
+				 u32 runlist, struct volt_vram_pool *pool,
+				 struct volt_gsp_init_summary *state,
+				 u8 src_is_vidmem, u64 src_dma,
+				 u8 dst_is_vidmem, u64 dst_dma, u32 size,
+				 u32 timeout_ms,
+				 struct volt_ce_copy_result *out);
+
 struct volt_fmc_boot_result {
 	u32 br_retcode;
 	u32 mailbox0;
@@ -485,6 +626,20 @@ struct volt_nv_priv {
 	u64 client_heap_base;
 	u64 client_heap_limit;
 	bool gsp_running;
+	/* /dev/volt_nv UAPI state */
+	struct miscdevice miscdev;
+	struct mutex uapi_lock;
+	bool misc_registered;
+	struct volt_uapi_alloc allocs[VOLT_MAX_ALLOCS];
+	u64 vram_bytes;
+	u8 arch_id;
+	u8 impl_id;
+	void __iomem *doorbell_map;
+	u32 ce_index;
+	u32 ce_runlist;
+	bool ce_ready;
+	u8 *ce_buf;
+	dma_addr_t ce_buf_dma;
 };
 
 static void volt_bar1_doorbell_ring(void *ctx, u32 token)
@@ -1066,7 +1221,7 @@ static int volt_stage_and_boot_gb20x(struct volt_nv_priv *priv,
 							 got_bar1, got_pramin);
 
 						/* Run live Blackwell Copy Engine H2D + D2H hardware DMA self-test. */
-						if (pr_ok && test_ce_dma) {
+						if (pr_ok) {
 							u32 ce_idx = 4, ce_rl = 13;
 							u32 ei;
 							void __iomem *db_map;
@@ -1092,7 +1247,16 @@ static int volt_stage_and_boot_gb20x(struct volt_nv_priv *priv,
 
 							db_map = ioremap(pci_resource_start(priv->pdev, 1) + priv->bar1_state.doorbell_bar1_off, PAGE_SIZE);
 							ce_cpu = dma_alloc_coherent(dev, 64 * 1024, &ce_dma, GFP_KERNEL);
-							if (db_map && ce_cpu) {
+							if (db_map) {
+								priv->doorbell_map = db_map;
+								priv->ce_index = ce_idx;
+								priv->ce_runlist = ce_rl;
+								priv->ce_ready = true;
+								dev_info(dev, "volt_nv: CE%u (rl=%u) ready for UAPI copies (doorbell BAR1+0x%llx)\n",
+									 ce_idx, ce_rl,
+									 (unsigned long long)priv->bar1_state.doorbell_bar1_off);
+							}
+							if (test_ce_dma && db_map && ce_cpu) {
 								memset(ce_cpu, 0, 64 * 1024);
 								memset(&ce_res, 0, sizeof(ce_res));
 								cret = volt_nv_linux_ce_dma_selftest(
@@ -1115,12 +1279,12 @@ static int volt_stage_and_boot_gb20x(struct volt_nv_priv *priv,
 									 ce_res.dwords_mismatched,
 									 ce_res.vram_word0, ce_res.vram_word_last,
 									 ce_res.free_status, ce_res.elapsed_us);
-							} else {
+							} else if (test_ce_dma) {
 								dev_err(dev, "volt_nv: CE DMA self-test alloc/ioremap failed\n");
 							}
 							if (ce_cpu)
 								dma_free_coherent(dev, 64 * 1024, ce_cpu, ce_dma);
-							if (db_map)
+							if (db_map && !priv->ce_ready)
 								iounmap(db_map);
 						}
 					} else {
@@ -1172,6 +1336,343 @@ out_release_fw:
 		release_firmware(gsp_fw);
 	return ret;
 }
+
+/* ---- /dev/volt_nv file operations ---- */
+
+static struct volt_uapi_alloc *volt_uapi_find(struct volt_nv_priv *priv, u32 handle)
+{
+	if (handle == 0 || handle > VOLT_MAX_ALLOCS)
+		return NULL;
+	if (!priv->allocs[handle - 1].used)
+		return NULL;
+	return &priv->allocs[handle - 1];
+}
+
+static int volt_uapi_open(struct inode *inode, struct file *file)
+{
+	struct miscdevice *misc = file->private_data;
+	struct volt_nv_priv *priv = container_of(misc, struct volt_nv_priv, miscdev);
+
+	file->private_data = priv;
+	return 0;
+}
+
+static int volt_uapi_release(struct inode *inode, struct file *file)
+{
+	struct volt_nv_priv *priv = file->private_data;
+	int i;
+
+	if (!priv)
+		return 0;
+	mutex_lock(&priv->uapi_lock);
+	for (i = 0; i < VOLT_MAX_ALLOCS; i++) {
+		struct volt_uapi_alloc *a = &priv->allocs[i];
+
+		if (!a->used || a->owner != file)
+			continue;
+		if (a->is_vram) {
+			volt_nv_linux_vram_pool_free(&priv->vram_pool, a->dma_addr, a->size);
+		} else if (a->cpu) {
+			dma_free_coherent(&priv->pdev->dev, (size_t)a->size, a->cpu,
+					  (dma_addr_t)a->dma_addr);
+		}
+		memset(a, 0, sizeof(*a));
+	}
+	mutex_unlock(&priv->uapi_lock);
+	return 0;
+}
+
+static int volt_uapi_query(struct volt_nv_priv *priv, unsigned long arg)
+{
+	struct volt_uapi_query_device q;
+
+	memset(&q, 0, sizeof(q));
+	q.uapi_major = VOLT_NV_UAPI_MAJOR;
+	q.uapi_minor = VOLT_NV_UAPI_MINOR;
+	q.pci_vendor_id = priv->pdev->vendor;
+	q.pci_device_id = priv->pdev->device;
+	q.pci_sub_vendor_id = priv->pdev->subsystem_vendor;
+	q.pci_sub_device_id = priv->pdev->subsystem_device;
+	q.pci_revision = priv->pdev->revision;
+	q.arch_id = priv->arch_id;
+	q.impl_id = priv->impl_id;
+	q.gsp_ready = priv->init_sum.init_done;
+	q.vram_bytes = priv->vram_bytes;
+	q.bar0_bytes = (u64)pci_resource_len(priv->pdev, 0);
+	q.bar1_bytes = (u64)pci_resource_len(priv->pdev, 1);
+	memcpy(q.gpu_name, priv->init_sum.static_cfg.gpu_name, sizeof(q.gpu_name));
+	q.fb_heap_base = priv->client_heap_base;
+	q.fb_heap_limit = priv->client_heap_limit;
+	if (copy_to_user((void __user *)arg, &q, sizeof(q)))
+		return -EFAULT;
+	return 0;
+}
+
+static int volt_uapi_telemetry(struct volt_nv_priv *priv, unsigned long arg)
+{
+	struct volt_uapi_telemetry t;
+
+	memset(&t, 0, sizeof(t));
+	mutex_lock(&priv->uapi_lock);
+	/* Refresh live P-state / temperature / clocks through GSP-RM. */
+	if (priv->gsp_running && priv->cmdq_cpu && priv->elem_buf && priv->rpc_scratch) {
+		volt_nv_linux_query_telemetry(&priv->hal_ops, priv->cmdq_cpu,
+					      priv->cmdq_bytes, priv->elem_buf,
+					      VOLT_ELEM_BUF_BYTES, priv->rpc_scratch,
+					      VOLT_RPC_SCRATCH_BYTES, &priv->init_sum,
+					      &priv->rm_probe);
+	}
+	if (priv->rm_probe.pstate_valid) {
+		t.valid_mask |= VOLT_TELEM_VALID_PSTATE;
+		t.pstate = priv->rm_probe.pstate;
+	}
+	if (priv->rm_probe.temp_valid) {
+		t.valid_mask |= VOLT_TELEM_VALID_TEMP;
+		t.temp_millic = priv->rm_probe.temp_millic;
+	}
+	if (priv->rm_probe.clk_valid) {
+		t.valid_mask |= VOLT_TELEM_VALID_GPC_CLK | VOLT_TELEM_VALID_MEM_CLK;
+		t.gpc_mhz = priv->rm_probe.gpc_mhz;
+		t.mem_mhz = priv->rm_probe.mem_mhz;
+	}
+	mutex_unlock(&priv->uapi_lock);
+	if (copy_to_user((void __user *)arg, &t, sizeof(t)))
+		return -EFAULT;
+	return 0;
+}
+
+static int volt_uapi_mem_alloc(struct volt_nv_priv *priv, struct file *file, unsigned long arg)
+{
+	struct volt_uapi_mem_alloc a;
+	struct volt_uapi_alloc *slot = NULL;
+	u64 rounded, align;
+	bool is_vram;
+	int i, ret = 0;
+
+	if (copy_from_user(&a, (void __user *)arg, sizeof(a)))
+		return -EFAULT;
+	is_vram = (a.flags & VOLT_MEM_FLAG_VRAM) != 0;
+	if (is_vram == ((a.flags & VOLT_MEM_FLAG_SYSMEM) != 0))
+		return -EINVAL;
+	if (a.size == 0 || a.size > (64ULL << 20))
+		return -EINVAL;
+	align = a.align ? a.align : PAGE_SIZE;
+	if ((align & (align - 1)) != 0 || align > (2ULL << 20))
+		return -EINVAL;
+	rounded = PAGE_ALIGN(a.size);
+
+	mutex_lock(&priv->uapi_lock);
+	for (i = 0; i < VOLT_MAX_ALLOCS; i++) {
+		if (!priv->allocs[i].used) {
+			slot = &priv->allocs[i];
+			break;
+		}
+	}
+	if (!slot) {
+		ret = -ENOMEM;
+		goto out_unlock;
+	}
+	memset(slot, 0, sizeof(*slot));
+	slot->is_vram = is_vram;
+	slot->size = rounded;
+	if (is_vram) {
+		u64 fb_pa = 0;
+
+		if (!priv->bar1_state.active) {
+			ret = -ENODEV;
+			goto out_unlock;
+		}
+		ret = volt_nv_linux_vram_pool_alloc(&priv->hal_ops, &priv->vram_pool,
+						    a.size, align, &fb_pa);
+		if (ret)
+			goto out_unlock;
+		slot->dma_addr = fb_pa;
+		a.gpu_va = fb_pa;
+	} else {
+		dma_addr_t dma = 0;
+		void *cpu = dma_alloc_coherent(&priv->pdev->dev, (size_t)rounded, &dma, GFP_KERNEL);
+
+		if (!cpu) {
+			ret = -ENOMEM;
+			goto out_unlock;
+		}
+		memset(cpu, 0, (size_t)rounded);
+		slot->cpu = cpu;
+		slot->dma_addr = (u64)dma;
+		a.gpu_va = (u64)dma;
+	}
+	slot->owner = file;
+	slot->used = true;
+	a.handle = (u32)(slot - priv->allocs) + 1;
+	a.dma_addr = slot->dma_addr;
+	a.mmap_offset = ((u64)a.handle) << 32;
+	if (copy_to_user((void __user *)arg, &a, sizeof(a)))
+		ret = -EFAULT;
+out_unlock:
+	if (ret && slot && slot->used) {
+		/* copy_to_user failed after a live allocation: roll back below via free path */
+		if (slot->is_vram) {
+			volt_nv_linux_vram_pool_free(&priv->vram_pool, slot->dma_addr, slot->size);
+		} else if (slot->cpu) {
+			dma_free_coherent(&priv->pdev->dev, (size_t)slot->size, slot->cpu,
+					  (dma_addr_t)slot->dma_addr);
+		}
+		memset(slot, 0, sizeof(*slot));
+	}
+	mutex_unlock(&priv->uapi_lock);
+	return ret;
+}
+
+static int volt_uapi_mem_free(struct volt_nv_priv *priv, unsigned long arg)
+{
+	struct volt_uapi_mem_free f;
+	struct volt_uapi_alloc *a;
+	int ret = 0;
+
+	if (copy_from_user(&f, (void __user *)arg, sizeof(f)))
+		return -EFAULT;
+	mutex_lock(&priv->uapi_lock);
+	a = volt_uapi_find(priv, f.handle);
+	if (!a) {
+		ret = -EINVAL;
+	} else {
+		if (a->is_vram) {
+			volt_nv_linux_vram_pool_free(&priv->vram_pool, a->dma_addr, a->size);
+		} else if (a->cpu) {
+			dma_free_coherent(&priv->pdev->dev, (size_t)a->size, a->cpu,
+					  (dma_addr_t)a->dma_addr);
+		}
+		memset(a, 0, sizeof(*a));
+	}
+	mutex_unlock(&priv->uapi_lock);
+	return ret;
+}
+
+static int volt_uapi_ce_copy(struct volt_nv_priv *priv, unsigned long arg)
+{
+	struct volt_uapi_ce_copy c;
+	struct volt_ce_copy_result res;
+	struct volt_uapi_alloc *src, *dst;
+	int ret;
+
+	if (copy_from_user(&c, (void __user *)arg, sizeof(c)))
+		return -EFAULT;
+	if (c.size == 0 || c.size > 64 * 1024)
+		return -EINVAL;
+	memset(&res, 0, sizeof(res));
+	mutex_lock(&priv->uapi_lock);
+	src = volt_uapi_find(priv, c.src_handle);
+	dst = volt_uapi_find(priv, c.dst_handle);
+	if (!src || !dst || (u64)c.src_offset + c.size > src->size ||
+	    (u64)c.dst_offset + c.size > dst->size) {
+		ret = -EINVAL;
+		goto out;
+	}
+	if (!priv->ce_ready || !priv->doorbell_map || !priv->gsp_running) {
+		ret = -ENODEV;
+		goto out;
+	}
+	if (!priv->ce_buf) {
+		priv->ce_buf = dma_alloc_coherent(&priv->pdev->dev, 64 * 1024,
+						   &priv->ce_buf_dma, GFP_KERNEL);
+		if (!priv->ce_buf) {
+			ret = -ENOMEM;
+			goto out;
+		}
+	}
+	memset(priv->ce_buf, 0, 64 * 1024);
+	ret = volt_nv_linux_ce_copy(&priv->hal_ops, volt_bar1_doorbell_ring,
+				    priv->doorbell_map, priv->cmdq_cpu, priv->cmdq_bytes,
+				    priv->elem_buf, VOLT_ELEM_BUF_BYTES, priv->rpc_scratch,
+				    VOLT_RPC_SCRATCH_BYTES, priv->ce_buf,
+				    (u64)priv->ce_buf_dma, 64 * 1024, priv->ce_index,
+				    priv->ce_runlist, &priv->vram_pool, &priv->init_sum,
+				    src->is_vram ? 1 : 0, src->dma_addr + c.src_offset,
+				    dst->is_vram ? 1 : 0, dst->dma_addr + c.dst_offset,
+				    c.size, c.timeout_ms, &res);
+	if (ret)
+		dev_err(&priv->pdev->dev,
+			"volt_nv: CE copy failed ret=%d step=%u rm_status=0x%x token=0x%08x sema=0x%08x free=0x%x %u us (src h=%u vid=%u dma=0x%llx off=%u, dst h=%u vid=%u dma=0x%llx off=%u, size=%u)\n",
+			ret, res.step, res.rm_status, res.work_submit_token,
+			res.sema_value, res.free_status, res.elapsed_us,
+			c.src_handle, src->is_vram, (unsigned long long)(src->dma_addr + c.src_offset), c.src_offset,
+			c.dst_handle, dst->is_vram, (unsigned long long)(dst->dma_addr + c.dst_offset), c.dst_offset,
+			c.size);
+	c.status = (ret == 0) ? 0 : (res.rm_status ? res.rm_status : (u32)(-ret));
+	c.elapsed_us = res.elapsed_us;
+	c.fence_value = res.sema_value;
+	if (copy_to_user((void __user *)arg, &c, sizeof(c)) && ret == 0)
+		ret = -EFAULT;
+out:
+	mutex_unlock(&priv->uapi_lock);
+	return ret;
+}
+
+static long volt_uapi_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{
+	struct volt_nv_priv *priv = file->private_data;
+
+	switch (cmd) {
+	case VOLT_NV_IOCTL_QUERY_DEVICE:
+		return volt_uapi_query(priv, arg);
+	case VOLT_NV_IOCTL_TELEMETRY:
+		return volt_uapi_telemetry(priv, arg);
+	case VOLT_NV_IOCTL_MEM_ALLOC:
+		return volt_uapi_mem_alloc(priv, file, arg);
+	case VOLT_NV_IOCTL_MEM_FREE:
+		return volt_uapi_mem_free(priv, arg);
+	case VOLT_NV_IOCTL_CE_COPY:
+		return volt_uapi_ce_copy(priv, arg);
+	default:
+		return -ENOTTY;
+	}
+}
+
+static int volt_uapi_mmap(struct file *file, struct vm_area_struct *vma)
+{
+	struct volt_nv_priv *priv = file->private_data;
+	unsigned long pgoff = vma->vm_pgoff;
+	u32 handle = (u32)(pgoff >> 20);
+	unsigned long inner_pgoff = pgoff & ((1UL << 20) - 1);
+	struct volt_uapi_alloc *a;
+	unsigned long phys_pfn;
+	pgprot_t prot;
+
+	if (handle == 0 || handle > VOLT_MAX_ALLOCS)
+		return -EINVAL;
+	a = &priv->allocs[handle - 1];
+	if (!a->used)
+		return -EINVAL;
+	if (((u64)inner_pgoff << PAGE_SHIFT) + (vma->vm_end - vma->vm_start) > a->size)
+		return -EINVAL;
+	if (a->is_vram) {
+		phys_pfn = (pci_resource_start(priv->pdev, 1) >> PAGE_SHIFT) +
+			   (unsigned long)(a->dma_addr >> PAGE_SHIFT) + inner_pgoff;
+		prot = pgprot_writecombine(vma->vm_page_prot);
+		vm_flags_set(vma, VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTCOPY);
+		return remap_pfn_range(vma, vma->vm_start, phys_pfn,
+				       vma->vm_end - vma->vm_start, prot);
+	} else {
+		unsigned long saved_pgoff = vma->vm_pgoff;
+		int mret;
+
+		vma->vm_pgoff = inner_pgoff;
+		mret = dma_mmap_coherent(&priv->pdev->dev, vma, a->cpu,
+					 (dma_addr_t)a->dma_addr, (size_t)a->size);
+		if (mret)
+			vma->vm_pgoff = saved_pgoff;
+		return mret;
+	}
+}
+
+static const struct file_operations volt_uapi_fops = {
+	.owner = THIS_MODULE,
+	.open = volt_uapi_open,
+	.release = volt_uapi_release,
+	.unlocked_ioctl = volt_uapi_ioctl,
+	.compat_ioctl = volt_uapi_ioctl,
+	.mmap = volt_uapi_mmap,
+};
 
 static int volt_nv_pci_probe(struct pci_dev *pdev,
 			     const struct pci_device_id *id)
@@ -1252,8 +1753,27 @@ static int volt_nv_pci_probe(struct pci_dev *pdev,
 		 (unsigned long long)summary.wpr2_start,
 		 (unsigned long long)summary.wpr2_end);
 
+	priv->vram_bytes = summary.vram_bytes;
+	priv->arch_id = summary.arch_id;
+	priv->impl_id = summary.impl_id;
+
 	if (summary.is_blackwell_gb20x)
 		volt_stage_and_boot_gb20x(priv, &ops, summary.vram_bytes);
+
+	mutex_init(&priv->uapi_lock);
+	priv->miscdev.name = "volt_nv";
+	priv->miscdev.minor = MISC_DYNAMIC_MINOR;
+	priv->miscdev.parent = &pdev->dev;
+	priv->miscdev.fops = &volt_uapi_fops;
+	priv->miscdev.mode = 0666;
+	ret = misc_register(&priv->miscdev);
+	if (ret) {
+		dev_warn(&pdev->dev, "volt_nv: misc_register /dev/volt_nv failed: %d (UAPI unavailable)\n", ret);
+	} else {
+		priv->misc_registered = true;
+		dev_info(&pdev->dev, "volt_nv: registered /dev/volt_nv (UAPI v%u.%u)\n",
+			 VOLT_NV_UAPI_MAJOR, VOLT_NV_UAPI_MINOR);
+	}
 
 	return 0;
 }
@@ -1263,6 +1783,30 @@ static void volt_nv_pci_remove(struct pci_dev *pdev)
 	struct volt_nv_priv *priv = pci_get_drvdata(pdev);
 
 	if (priv) {
+		int ai;
+
+		if (priv->misc_registered)
+			misc_deregister(&priv->miscdev);
+		for (ai = 0; ai < VOLT_MAX_ALLOCS; ai++) {
+			struct volt_uapi_alloc *a = &priv->allocs[ai];
+
+			if (!a->used)
+				continue;
+			if (a->is_vram) {
+				volt_nv_linux_vram_pool_free(&priv->vram_pool, a->dma_addr, a->size);
+			} else if (a->cpu) {
+				dma_free_coherent(&pdev->dev, (size_t)a->size, a->cpu, (dma_addr_t)a->dma_addr);
+			}
+			memset(a, 0, sizeof(*a));
+		}
+		if (priv->doorbell_map) {
+			iounmap(priv->doorbell_map);
+			priv->doorbell_map = NULL;
+		}
+		if (priv->ce_buf) {
+			dma_free_coherent(&pdev->dev, 64 * 1024, priv->ce_buf, priv->ce_buf_dma);
+			priv->ce_buf = NULL;
+		}
 		if (priv->bar1_state.active) {
 			int bret = volt_nv_linux_fini_mmu_bar1(&priv->hal_ops,
 							       &priv->vram_pool,

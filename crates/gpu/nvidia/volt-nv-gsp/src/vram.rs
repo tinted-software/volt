@@ -211,7 +211,10 @@ impl Bar0VramWindow {
                 )?;
                 mmu_reg::NV_VF_MMU_INVALIDATE_TRIGGER_ALL_VA
             }
-            None => mmu_reg::NV_VF_MMU_INVALIDATE_TRIGGER_ALL_VA | mmu_reg::NV_VF_MMU_INVALIDATE_ALL_PDBS,
+            None => {
+                mmu_reg::NV_VF_MMU_INVALIDATE_TRIGGER_ALL_VA
+                    | mmu_reg::NV_VF_MMU_INVALIDATE_ALL_PDBS
+            }
         };
         bar0.write32(mmu_reg::NV_VF_MMU_INVALIDATE, cmd)?;
         self.wait_tlb_idle(bar0, clock)
@@ -308,7 +311,8 @@ impl VramPool {
             let mut i = rem;
             let mut res = None;
             while i + n <= total {
-                if step == 1 && (i & 63) == 0 && i + 64 <= total && self.bitmap[i / 64] == u64::MAX {
+                if step == 1 && (i & 63) == 0 && i + 64 <= total && self.bitmap[i / 64] == u64::MAX
+                {
                     i += 64;
                     continue;
                 }
@@ -368,7 +372,9 @@ impl VramPool {
         size: u64,
         align: u64,
     ) -> Result<u64> {
-        let pa = self.alloc_raw(size, align, false).ok_or(Error::OutOfMemory)?;
+        let pa = self
+            .alloc_raw(size, align, false)
+            .ok_or(Error::OutOfMemory)?;
         let aligned = align_up(size, PAGE_4K);
         if let Err(e) = win.fill32(bar0, pa, 0, aligned) {
             self.free(pa, aligned);
@@ -386,7 +392,9 @@ impl VramPool {
         size: u64,
         align: u64,
     ) -> Result<u64> {
-        let pa = self.alloc_raw(size, align, true).ok_or(Error::OutOfMemory)?;
+        let pa = self
+            .alloc_raw(size, align, true)
+            .ok_or(Error::OutOfMemory)?;
         let aligned = align_up(size, PAGE_4K);
         if let Err(e) = win.fill32(bar0, pa, 0, aligned) {
             self.free(pa, aligned);

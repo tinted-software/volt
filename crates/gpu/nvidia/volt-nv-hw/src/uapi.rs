@@ -1,0 +1,238 @@
+//! Versioned `/dev/volt_nv` kernel<->userspace ABI (`#![no_std]`, zero deps).
+//!
+//! Shared by the Linux KMD (`volt-nv-linux` / `volt_nv_shim.c`) and userspace UMD
+//! (`volt-nv-umd`, `volt-cli`). All structures are `#[repr(C)]` and must stay
+//! layout-identical to their C counterparts in `kbuild/volt_nv_shim.c`.
+//!
+//! # Design
+//! The ABI is deliberately shallow and extensible: a device query, live telemetry,
+//! memory allocation with `mmap`, and a synchronous Copy Engine copy. Channel
+//! submission for rendering/compute builds on the same fd later (versioned by
+//! [`VOLT_NV_UAPI_MAJOR`] / [`VOLT_NV_UAPI_MINOR`]).
+
+/// UAPI major version: bumped on incompatible changes.
+pub const VOLT_NV_UAPI_MAJOR: u16 = 1;
+/// UAPI minor version: bumped on backwards-compatible additions.
+pub const VOLT_NV_UAPI_MINOR: u16 = 0;
+
+/// ioctl type magic (`'V'`).
+pub const VOLT_NV_IOCTL_TYPE: u32 = 0x56;
+
+const IOC_NRBITS: u32 = 8;
+const IOC_TYPEBITS: u32 = 8;
+const IOC_SIZEBITS: u32 = 14;
+const IOC_DIRBITS: u32 = 2;
+const IOC_NRSHIFT: u32 = 0;
+const IOC_TYPESHIFT: u32 = IOC_NRSHIFT + IOC_NRBITS;
+const IOC_SIZESHIFT: u32 = IOC_TYPESHIFT + IOC_TYPEBITS;
+const IOC_DIRSHIFT: u32 = IOC_SIZESHIFT + IOC_SIZEBITS;
+const IOC_NONE: u32 = 0;
+const IOC_WRITE: u32 = 1;
+const IOC_READ: u32 = 2;
+
+/// Linux `_IOC(dir, type, nr, size)`.
+pub const fn ioc(dir: u32, ty: u32, nr: u32, size: u32) -> u32 {
+    (dir << IOC_DIRSHIFT) | (ty << IOC_TYPESHIFT) | (nr << IOC_NRSHIFT) | (size << IOC_SIZESHIFT)
+}
+
+/// Linux `_IOW(type, nr, size)`.
+pub const fn ioctl_iow(ty: u32, nr: u32, size: u32) -> u32 {
+    ioc(IOC_WRITE, ty, nr, size)
+}
+
+/// Linux `_IOR(type, nr, size)`.
+pub const fn ioctl_ior(ty: u32, nr: u32, size: u32) -> u32 {
+    ioc(IOC_READ, ty, nr, size)
+}
+
+/// Linux `_IOWR(type, nr, size)`.
+pub const fn ioctl_iowr(ty: u32, nr: u32, size: u32) -> u32 {
+    ioc(IOC_WRITE | IOC_READ, ty, nr, size)
+}
+
+/// Linux `_IO(type, nr)`.
+pub const fn ioctl_io(ty: u32, nr: u32) -> u32 {
+    ioc(IOC_NONE, ty, nr, 0)
+}
+
+/// `QueryDevice` ioctl number.
+pub const VOLT_NV_IOCTL_QUERY_DEVICE: u32 = ioctl_iowr(VOLT_NV_IOCTL_TYPE, 0, 160);
+/// `Telemetry` ioctl number.
+pub const VOLT_NV_IOCTL_TELEMETRY: u32 = ioctl_iowr(VOLT_NV_IOCTL_TYPE, 1, 64);
+/// `MemAlloc` ioctl number.
+pub const VOLT_NV_IOCTL_MEM_ALLOC: u32 = ioctl_iowr(VOLT_NV_IOCTL_TYPE, 2, 72);
+/// `MemFree` ioctl number.
+pub const VOLT_NV_IOCTL_MEM_FREE: u32 = ioctl_iow(VOLT_NV_IOCTL_TYPE, 3, 8);
+/// `CeCopy` ioctl number.
+pub const VOLT_NV_IOCTL_CE_COPY: u32 = ioctl_iowr(VOLT_NV_IOCTL_TYPE, 4, 40);
+
+/// Answers the device's identity and supported UAPI version (`VOLT_NV_IOCTL_QUERY_DEVICE`).
+///
+/// On input, `uapi_major` / `uapi_minor` are the version userspace speaks; on output
+/// they are the version the kernel implements ([`VOLT_NV_UAPI_MAJOR`] /
+/// [`VOLT_NV_UAPI_MINOR`]). `gpu_name` is NUL-terminated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+pub struct QueryDevice {
+    pub uapi_major: u16,
+    pub uapi_minor: u16,
+    pub pci_vendor_id: u16,
+    pub pci_device_id: u16,
+    pub pci_sub_vendor_id: u16,
+    pub pci_sub_device_id: u16,
+    pub pci_revision: u8,
+    pub arch_id: u8,
+    pub impl_id: u8,
+    /// 1 once GSP-RM answered `GSP_INIT`.
+    pub gsp_ready: u8,
+    pub vram_bytes: u64,
+    pub bar0_bytes: u64,
+    pub bar1_bytes: u64,
+    /// GSP-RM firmware version, packed BCD (`0x0620_7010` = 620.70.10), 0 if unknown.
+    pub gsp_rm_version: u32,
+    pub gpu_name: [u8; 64],
+    /// Largest usable unprotected FB heap from GSP static info.
+    pub fb_heap_base: u64,
+    pub fb_heap_limit: u64,
+    pub _reserved: [u64; 4],
+}
+
+const _: () = assert!(core::mem::size_of::<QueryDevice>() == 160);
+
+impl Default for QueryDevice {
+    fn default() -> Self {
+        Self {
+            uapi_major: 0,
+            uapi_minor: 0,
+            pci_vendor_id: 0,
+            pci_device_id: 0,
+            pci_sub_vendor_id: 0,
+            pci_sub_device_id: 0,
+            pci_revision: 0,
+            arch_id: 0,
+            impl_id: 0,
+            gsp_ready: 0,
+            vram_bytes: 0,
+            bar0_bytes: 0,
+            bar1_bytes: 0,
+            gsp_rm_version: 0,
+            gpu_name: [0; 64],
+            fb_heap_base: 0,
+            fb_heap_limit: 0,
+            _reserved: [0; 4],
+        }
+    }
+}
+
+/// `Telemetry::valid_mask` bits.
+pub const TELEM_VALID_PSTATE: u32 = 1 << 0;
+pub const TELEM_VALID_TEMP: u32 = 1 << 1;
+pub const TELEM_VALID_GPC_CLK: u32 = 1 << 2;
+pub const TELEM_VALID_MEM_CLK: u32 = 1 << 3;
+pub const TELEM_VALID_GPU_UTIL: u32 = 1 << 4;
+pub const TELEM_VALID_MEM_UTIL: u32 = 1 << 5;
+pub const TELEM_VALID_POWER: u32 = 1 << 6;
+pub const TELEM_VALID_VOLTAGE: u32 = 1 << 7;
+
+/// Live GPU telemetry sampled through GSP-RM (`VOLT_NV_IOCTL_TELEMETRY`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(C)]
+pub struct Telemetry {
+    pub valid_mask: u32,
+    pub pstate: u32,
+    pub temp_millic: i32,
+    pub gpc_mhz: u32,
+    pub mem_mhz: u32,
+    pub gpu_util_pct: u32,
+    pub mem_util_pct: u32,
+    pub power_mw: u32,
+    pub voltage_mv: u32,
+    pub _reserved: [u32; 7],
+}
+
+const _: () = assert!(core::mem::size_of::<Telemetry>() == 64);
+
+/// `MemAlloc::flags`: allocate in video memory (BAR1-mappable).
+pub const MEM_FLAG_VRAM: u32 = 1 << 0;
+/// `MemAlloc::flags`: allocate coherent system memory.
+pub const MEM_FLAG_SYSMEM: u32 = 1 << 1;
+/// `MemAlloc::flags`: cached CPU mapping (system memory only).
+pub const MEM_FLAG_CACHED: u32 = 1 << 2;
+/// `MemAlloc::flags`: zero the allocation.
+pub const MEM_FLAG_ZEROED: u32 = 1 << 3;
+
+/// Allocates a GPU-accessible buffer (`VOLT_NV_IOCTL_MEM_ALLOC`).
+///
+/// `mmap()` the fd at `mmap_offset` for `size` bytes to access it from the CPU.
+/// VRAM buffers map through BAR1; system memory through the coherent DMA mapping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(C)]
+pub struct MemAlloc {
+    pub flags: u32,
+    pub _pad0: u32,
+    pub size: u64,
+    pub align: u64,
+    // outputs
+    pub handle: u32,
+    pub _pad1: u32,
+    pub gpu_va: u64,
+    /// DMA / physical address of the buffer (usable by engines).
+    pub dma_addr: u64,
+    /// Byte offset to pass to `mmap()`.
+    pub mmap_offset: u64,
+    pub _reserved: [u64; 2],
+}
+
+const _: () = assert!(core::mem::size_of::<MemAlloc>() == 72);
+
+/// Frees a buffer from [`MemAlloc`] (`VOLT_NV_IOCTL_MEM_FREE`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(C)]
+pub struct MemFree {
+    pub handle: u32,
+    pub _pad: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<MemFree>() == 8);
+
+/// Synchronous Copy Engine copy between two allocated buffers
+/// (`VOLT_NV_IOCTL_CE_COPY`): `size` bytes from `src_handle + src_offset` to
+/// `dst_handle + dst_offset` via a hardware CE channel, waiting for the
+/// completion semaphore (up to `timeout_ms`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(C)]
+pub struct CeCopy {
+    pub src_handle: u32,
+    pub dst_handle: u32,
+    pub src_offset: u32,
+    pub dst_offset: u32,
+    pub size: u32,
+    pub timeout_ms: u32,
+    // outputs
+    /// 0 on success, otherwise the RM status or a negative errno.
+    pub status: u32,
+    pub elapsed_us: u32,
+    pub fence_value: u32,
+    pub _pad: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<CeCopy>() == 40);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ioctl_numbers_match_linux_encoding() {
+        // _IOWR('V', 0, 160): dir=3, type='V', nr=0, size=160
+        assert_eq!(VOLT_NV_IOCTL_QUERY_DEVICE, 0xC0A0_5600);
+        // _IOWR('V', 1, 64): dir=3<<30, size=64<<16, type='V'<<8, nr=1
+        assert_eq!(VOLT_NV_IOCTL_TELEMETRY, 0xC040_5601);
+        // _IOWR('V', 2, 72)
+        assert_eq!(VOLT_NV_IOCTL_MEM_ALLOC, 0xC048_5602);
+        // _IOW('V', 3, 8): dir=1<<30
+        assert_eq!(VOLT_NV_IOCTL_MEM_FREE, 0x4008_5603);
+        // _IOWR('V', 4, 40)
+        assert_eq!(VOLT_NV_IOCTL_CE_COPY, 0xC028_5604);
+    }
+}

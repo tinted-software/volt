@@ -98,11 +98,7 @@ pub const fn va_indices_4k(va: u64) -> (u16, u16, u16, u16, u16, u16) {
 
 /// Computes `NV_MMU_VER3_PTE_PCF` for protection, cacheability, and access-counter enable.
 #[inline]
-pub const fn pte_pcf_v3(
-    prot: MmuV3Protection,
-    cached: bool,
-    access_counters_enabled: bool,
-) -> u64 {
+pub const fn pte_pcf_v3(prot: MmuV3Protection, cached: bool, access_counters_enabled: bool) -> u64 {
     match (access_counters_enabled, prot, cached) {
         (true, MmuV3Protection::ReadOnly, true) => PTE_PCF_REGULAR_RO_NO_ATOMIC_CACHED_ACE,
         (true, MmuV3Protection::ReadOnly, false) => PTE_PCF_REGULAR_RO_NO_ATOMIC_UNCACHED_ACE,
@@ -307,7 +303,10 @@ mod tests {
 
         let pde = make_single_pde_v3(Some((0x1_EF46_5000, true)), false);
         assert_eq!(pde_child_v3(pde), Some(0x1_EF46_5000));
-        assert_eq!(pde & 0x3F, PDE_APERTURE_VIDEO_MEMORY | (PDE_PCF_VALID_UNCACHED_ATS_NOT_ALLOWED << 3));
+        assert_eq!(
+            pde & 0x3F,
+            PDE_APERTURE_VIDEO_MEMORY | (PDE_PCF_VALID_UNCACHED_ATS_NOT_ALLOWED << 3)
+        );
 
         let [big, small] = make_dual_pde_v3(None, Some((0x1_EE00_0000, true)), false);
         assert_eq!(pde_child_v3(big), None);
