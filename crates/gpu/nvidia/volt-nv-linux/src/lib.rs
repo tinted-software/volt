@@ -1933,6 +1933,173 @@ pub unsafe extern "C" fn volt_nv_linux_probe_rm_controls(
     0
 }
 
+/// Initializes the kernel VRAM pool (`64 MiB` carved from the top of the largest usable
+/// unprotected FB region below GSP-RM's BAR1/BAR2 PDEs and non-WPR heap) and builds
+/// the Blackwell MMU V3 1:1 BAR1 identity page tables (+ VF doorbell page).
+///
+/// Writes the safe bidirectional BAR1/PRAMIN probe VRAM address into `*probe_va_out`.
+///
+/// # Safety
+/// All pointers must be valid for their respective structs.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn volt_nv_linux_init_mmu_bar1(
+    ops: *const VoltLinuxHalOps,
+    static_cfg: *const volt_nv_gsp::msgq::GspStaticConfig,
+    bar1_size: u64,
+    pool_out: *mut volt_nv_gsp::vram::VramPool,
+    bar1_out: *mut volt_nv_gsp::vram::Bar1IdentityState,
+    heap_base_out: *mut u64,
+    heap_limit_out: *mut u64,
+    probe_va_out: *mut u64,
+) -> i32 {
+    use volt_nv_gsp::vram::*;
+
+    if ops.is_null()
+        || static_cfg.is_null()
+        || pool_out.is_null()
+        || bar1_out.is_null()
+        || heap_base_out.is_null()
+        || heap_limit_out.is_null()
+        || probe_va_out.is_null()
+    {
+        return -22;
+    }
+
+    // SAFETY: Checked non-null above.
+    let ops_val = unsafe { *ops };
+    let hal = LinuxHal::new(ops_val);
+    let sc = unsafe { &*static_cfg };
+    let pool = unsafe { &mut *pool_out };
+    let bar1_st = unsafe { &mut *bar1_out };
+
+    let Some((heap_base, heap_limit)) = usable_fb_heap_from_static_cfg(sc) else {
+        return -12; // -ENOMEM
+    };
+    let mut safe_top = heap_limit.saturating_add(1);
+    for guard in [sc.bar1_pde_base, sc.bar2_pde_base, sc.non_wpr_heap_offset] {
+        if guard != 0 && guard < safe_top {
+            safe_top = guard;
+        }
+    }
+    safe_top = align_down(safe_top, 2 << 20);
+    // Reserve 64 MiB for kernel-side page tables, instance blocks, USERD, and GR/CE buffers.
+    const KERNEL_POOL_BYTES: u64 = 64 << 20;
+    if safe_top <= heap_base + KERNEL_POOL_BYTES + (2 << 20) {
+        return -12;
+    }
+    let pool_base = align_down(safe_top - KERNEL_POOL_BYTES, 2 << 20);
+    if pool.init(pool_base, KERNEL_POOL_BYTES).is_err() {
+        return -12;
+    }
+
+    let mut win = Bar0VramWindow::new(true);
+    let st = match init_bar1_identity_v3(
+        hal.bar0(),
+        &mut win,
+        hal.clock(),
+        pool,
+        sc.bar1_pde_base,
+        bar1_size,
+        sc.fb_length,
+    ) {
+        Ok(s) => s,
+        Err(Error::TimedOut) => return -110,
+        Err(Error::OutOfMemory) => return -12,
+        Err(_) => return -5,
+    };
+    *bar1_st = st;
+
+    // Pick a 4 KiB-aligned probe page in `[heap_base, pool_base)` and `< st.vram_mapped`.
+    let candidate = align_up(heap_base.max(0x0010_0000), 4096);
+    let probe_va = if candidate + 4096 <= pool_base && candidate + 4096 <= st.vram_mapped {
+        candidate
+    } else {
+        align_up(heap_base, 4096)
+    };
+    unsafe {
+        *heap_base_out = heap_base;
+        *heap_limit_out = pool_base.saturating_sub(1);
+        *probe_va_out = probe_va;
+    }
+    0
+}
+
+/// Restores GSP-RM's original BAR1 root PDE, invalidates TLB, and frees BAR1 page tables.
+///
+/// # Safety
+/// All pointers must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn volt_nv_linux_fini_mmu_bar1(
+    ops: *const VoltLinuxHalOps,
+    pool: *mut volt_nv_gsp::vram::VramPool,
+    bar1_st: *mut volt_nv_gsp::vram::Bar1IdentityState,
+) -> i32 {
+    use volt_nv_gsp::vram::*;
+
+    if ops.is_null() || pool.is_null() || bar1_st.is_null() {
+        return -22;
+    }
+    let ops_val = unsafe { *ops };
+    let hal = LinuxHal::new(ops_val);
+    let pool_ref = unsafe { &mut *pool };
+    let st_ref = unsafe { &mut *bar1_st };
+    let mut win = Bar0VramWindow::new(true);
+    match restore_bar1_identity_v3(hal.bar0(), &mut win, hal.clock(), pool_ref, st_ref) {
+        Ok(()) => 0,
+        Err(Error::TimedOut) => -110,
+        Err(_) => -5,
+    }
+}
+
+/// Reads a 32-bit word from GPU VRAM via Blackwell BAR0 PRAMIN (`NV_XAL_EP_BAR0_WINDOW`).
+///
+/// # Safety
+/// `ops` and `out_val` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn volt_nv_linux_vram_rd32(
+    ops: *const VoltLinuxHalOps,
+    fb_pa: u64,
+    out_val: *mut u32,
+) -> i32 {
+    if ops.is_null() || out_val.is_null() {
+        return -22;
+    }
+    let hal = LinuxHal::new(unsafe { *ops });
+    let mut win = volt_nv_gsp::vram::Bar0VramWindow::new(true);
+    match win.rd32(hal.bar0(), fb_pa) {
+        Ok(v) => {
+            unsafe { *out_val = v };
+            0
+        }
+        Err(_) => -5,
+    }
+}
+
+/// Writes a 32-bit word to GPU VRAM via Blackwell BAR0 PRAMIN (`NV_XAL_EP_BAR0_WINDOW`) and flushes FB.
+///
+/// # Safety
+/// `ops` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn volt_nv_linux_vram_wr32(
+    ops: *const VoltLinuxHalOps,
+    fb_pa: u64,
+    val: u32,
+) -> i32 {
+    if ops.is_null() {
+        return -22;
+    }
+    let hal = LinuxHal::new(unsafe { *ops });
+    let mut win = volt_nv_gsp::vram::Bar0VramWindow::new(true);
+    if win.wr32(hal.bar0(), fb_pa, val).is_err() {
+        return -5;
+    }
+    if win.fb_flush(hal.bar0(), hal.clock()).is_err() {
+        return -110;
+    }
+    0
+}
+
 /// Result of programming the Hopper/Blackwell FMC BootROM registers and (optionally)
 /// launching `RISCV_CPUCTL_STARTCPU`.
 #[derive(Debug, Clone, Copy, Default)]

@@ -7,6 +7,7 @@
 #![no_std]
 
 pub mod chipset;
+pub mod mmu;
 pub mod regs;
 
 use volt_core::{ByteWriter, Result};

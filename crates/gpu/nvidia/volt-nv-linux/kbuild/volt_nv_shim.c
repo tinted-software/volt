@@ -29,6 +29,7 @@
 #define VOLT_RPC_SCRATCH_BYTES (8 * 1024)
 #define VOLT_FB_REGION_MAX 16
 #define VOLT_MAX_FIFO_ENGINES 32
+#define VOLT_VRAM_POOL_BITMAP_WORDS 512
 
 static bool boot_gsp;
 module_param(boot_gsp, bool, 0444);
@@ -262,6 +263,29 @@ struct volt_rm_probe_summary {
 	struct volt_fifo_engine_entry engines[VOLT_MAX_FIFO_ENGINES];
 };
 
+struct volt_vram_pool {
+	u64 base;
+	u32 total_pages;
+	u32 used_pages;
+	u32 peak_pages;
+	u32 _pad;
+	u64 bitmap[VOLT_VRAM_POOL_BITMAP_WORDS];
+};
+
+struct volt_bar1_identity_state {
+	u64 root_pa;
+	u64 old_root_entry;
+	u64 new_root_entry;
+	u64 pd1_pa;
+	u64 pd0_pa;
+	u64 doorbell_pt_pa;
+	u64 vram_mapped;
+	u64 doorbell_bar1_off;
+	u32 n_pd0;
+	u8 active;
+	u8 _pad[3];
+};
+
 struct volt_fmc_boot_result {
 	u32 br_retcode;
 	u32 mailbox0;
@@ -325,6 +349,23 @@ extern int volt_nv_linux_probe_rm_controls(const struct volt_linux_hal_ops *ops,
 					   size_t rpc_scratch_bytes,
 					   struct volt_gsp_init_summary *state,
 					   struct volt_rm_probe_summary *out);
+extern int volt_nv_linux_init_mmu_bar1(const struct volt_linux_hal_ops *ops,
+				       const struct volt_gsp_static_config *static_cfg,
+				       u64 bar1_size,
+				       struct volt_vram_pool *pool_out,
+				       struct volt_bar1_identity_state *bar1_out,
+				       u64 *heap_base_out,
+				       u64 *heap_limit_out,
+				       u64 *probe_va_out);
+extern int volt_nv_linux_fini_mmu_bar1(const struct volt_linux_hal_ops *ops,
+				       struct volt_vram_pool *pool,
+				       struct volt_bar1_identity_state *bar1_st);
+extern int volt_nv_linux_vram_rd32(const struct volt_linux_hal_ops *ops,
+				   u64 fb_pa,
+				   u32 *out_val);
+extern int volt_nv_linux_vram_wr32(const struct volt_linux_hal_ops *ops,
+				   u64 fb_pa,
+				   u32 val);
 extern int volt_nv_linux_build_radix3_sg(u8 *table_cpu,
 					 size_t table_bytes,
 					 u64 table_dma,
@@ -400,6 +441,10 @@ struct volt_nv_priv {
 	struct volt_linux_hal_ops hal_ops;
 	struct volt_gsp_init_summary init_sum;
 	struct volt_rm_probe_summary rm_probe;
+	struct volt_vram_pool vram_pool;
+	struct volt_bar1_identity_state bar1_state;
+	u64 client_heap_base;
+	u64 client_heap_limit;
 	bool gsp_running;
 };
 
@@ -909,6 +954,71 @@ static int volt_stage_and_boot_gb20x(struct volt_nv_priv *priv,
 							 e->pbdma_ids[0], e->pbdma_ids[1]);
 					}
 				}
+
+				/* Log GSP-reported FB regions and initialize Blackwell MMU V3 + BAR1 1:1 mapping. */
+				{
+					u32 ri;
+					u64 bar1_len = (u64)pci_resource_len(priv->pdev, 1);
+					u64 probe_va = 0;
+					int mret;
+
+					for (ri = 0; ri < sc->num_fb_regions && ri < VOLT_FB_REGION_MAX; ri++) {
+						const struct volt_fb_region_info *r = &sc->fb_regions[ri];
+
+						dev_info(dev,
+							 "volt_nv:   fb_region[%u] [0x%llx..0x%llx] rsvd=0x%llx tag=%u flags=0x%x\n",
+							 ri,
+							 (unsigned long long)r->base,
+							 (unsigned long long)r->limit,
+							 (unsigned long long)r->reserved,
+							 r->tag, r->flags);
+					}
+					memset(&priv->vram_pool, 0, sizeof(priv->vram_pool));
+					memset(&priv->bar1_state, 0, sizeof(priv->bar1_state));
+					mret = volt_nv_linux_init_mmu_bar1(
+						ops, sc, bar1_len,
+						&priv->vram_pool, &priv->bar1_state,
+						&priv->client_heap_base, &priv->client_heap_limit,
+						&probe_va);
+					if (mret == 0) {
+						void __iomem *b1_probe;
+						u32 got_bar1 = 0, got_pramin = 0, flush_rd = 0;
+						int pr_ok = 0;
+
+						dev_info(dev,
+							 "volt_nv: MMU V3 BAR1 1:1 active! mapped=%llu MiB doorbell_off=0x%llx pd1=0x%llx pd0=0x%llx(%u pgs) pool=[0x%llx..0x%llx] client=[0x%llx..0x%llx]\n",
+							 (unsigned long long)(priv->bar1_state.vram_mapped >> 20),
+							 (unsigned long long)priv->bar1_state.doorbell_bar1_off,
+							 (unsigned long long)priv->bar1_state.pd1_pa,
+							 (unsigned long long)priv->bar1_state.pd0_pa,
+							 priv->bar1_state.n_pd0,
+							 (unsigned long long)priv->vram_pool.base,
+							 (unsigned long long)(priv->vram_pool.base + ((u64)priv->vram_pool.total_pages << 12) - 1),
+							 (unsigned long long)priv->client_heap_base,
+							 (unsigned long long)priv->client_heap_limit);
+
+						b1_probe = ioremap_wc(pci_resource_start(priv->pdev, 1) + probe_va, PAGE_SIZE);
+						if (b1_probe) {
+							volt_nv_linux_vram_wr32(ops, probe_va, 0x6a102b1aU);
+							got_bar1 = readl(b1_probe);
+							writel(0x51de0ba1U, b1_probe + 4);
+							flush_rd = readl(b1_probe + 4);
+							(void)flush_rd;
+							volt_nv_linux_vram_rd32(ops, probe_va + 4, &got_pramin);
+							volt_nv_linux_vram_wr32(ops, probe_va, 0);
+							volt_nv_linux_vram_wr32(ops, probe_va + 4, 0);
+							iounmap(b1_probe);
+							pr_ok = (got_bar1 == 0x6a102b1aU && got_pramin == 0x51de0ba1U);
+						}
+						dev_info(dev,
+							 "volt_nv: BAR1<->PRAMIN live check @ 0x%llx: %s (pramin->bar1=0x%08x want 0x6a102b1a, bar1->pramin=0x%08x want 0x51de0ba1)\n",
+							 (unsigned long long)probe_va,
+							 pr_ok ? "PASS" : "FAIL",
+							 got_bar1, got_pramin);
+					} else {
+						dev_err(dev, "volt_nv: init_mmu_bar1 failed: %d\n", mret);
+					}
+				}
 			} else {
 				const u64 *lrm = (const u64 *)(priv->meta_cpu + 0x24000);
 				u64 prm = put_rm;
@@ -1045,6 +1155,12 @@ static void volt_nv_pci_remove(struct pci_dev *pdev)
 	struct volt_nv_priv *priv = pci_get_drvdata(pdev);
 
 	if (priv) {
+		if (priv->bar1_state.active) {
+			int bret = volt_nv_linux_fini_mmu_bar1(&priv->hal_ops,
+							       &priv->vram_pool,
+							       &priv->bar1_state);
+			dev_info(&pdev->dev, "volt_nv: MMU V3 BAR1 restore on remove: ret=%d\n", bret);
+		}
 		if (priv->gsp_running && priv->cmdq_cpu && priv->elem_buf) {
 			int sret = volt_nv_linux_gsp_suspend(&priv->hal_ops,
 							     priv->cmdq_cpu, priv->cmdq_bytes,

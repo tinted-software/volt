@@ -8,7 +8,7 @@ pub mod pmc {
     pub const NV_PMC_BOOT_42: usize = 0x0000_0A00;
 }
 
-/// FB / MMU Write-Protected Region 2 (WPR2) registers used by GSP-RM.
+/// FB / MMU Write-Protected Region 2 (WPR2), BAR0 VRAM window, FB flush, and TLB invalidate registers.
 pub mod mmu {
     pub const NV_PFB_PRI_MMU_WPR2_ADDR_LO: usize = 0x001F_A824;
     pub const NV_PFB_PRI_MMU_WPR2_ADDR_HI: usize = 0x001F_A828;
@@ -16,6 +16,33 @@ pub mod mmu {
     pub const NV_PFB_PRI_MMU_LOCAL_MEMORY_RANGE_LEGACY: usize = 0x0010_0CE0;
     /// Local VRAM range register on Hopper/Blackwell+ (`NV_PFB_PRI_MMU_LOCAL_MEMORY_RANGE`).
     pub const NV_PFB_PRI_MMU_LOCAL_MEMORY_RANGE_BLACKWELL: usize = 0x001F_A3E0;
+
+    /// Legacy BAR0 1 MiB VRAM window base register (`NV_PBUS_BAR0_WINDOW`, Turing/Ampere/Ada).
+    pub const NV_PBUS_BAR0_WINDOW: usize = 0x0000_1700;
+    /// Hopper/Blackwell BAR0 1 MiB VRAM window register (`NV_XAL_EP_BAR0_WINDOW`, 64 KiB granularity).
+    pub const NV_XAL_EP_BAR0_WINDOW: usize = 0x0010_FD40;
+    /// BAR0 PRAMIN aperture base (1 MiB window into VRAM).
+    pub const NV_PRAMIN_BASE: usize = 0x0070_0000;
+    /// BAR0 PRAMIN aperture size (1 MiB).
+    pub const NV_PRAMIN_SIZE: usize = 0x0010_0000;
+
+    /// `NV_UFLUSH_FB_FLUSH`: write `1`, poll `(val & 3) == 0` to drain posted VRAM writes.
+    pub const NV_UFLUSH_FB_FLUSH: usize = 0x0007_0000;
+
+    /// Virtual Function MMU TLB invalidate registers (`NV_VIRTUAL_FUNCTION_PRIV_MMU_INVALIDATE_*`).
+    pub const NV_VF_MMU_INVALIDATE_PDB: usize = 0x00B8_30A0;
+    pub const NV_VF_MMU_INVALIDATE_UPPER_PDB: usize = 0x00B8_30A4;
+    pub const NV_VF_MMU_INVALIDATE: usize = 0x00B8_30B0;
+    pub const NV_VF_MMU_INVALIDATE_TRIGGER_ALL_VA: u32 = 0x8000_0001;
+    pub const NV_VF_MMU_INVALIDATE_ALL_PDBS: u32 = 1 << 1;
+    pub const NV_VF_MMU_INVALIDATE_BUSY: u32 = 1 << 31;
+
+    /// `NV_VIRTUAL_FUNCTION_DOORBELL` base page (`0x30090` lies within `[0x30000..0x40000)`).
+    pub const NV_VF_DOORBELL_PAGE: u64 = 0x0003_0000;
+    /// Offset of `NV_VIRTUAL_FUNCTION_DOORBELL` inside `NV_VF_DOORBELL_PAGE`.
+    pub const NV_VF_DOORBELL_OFFSET: usize = 0x0090;
+    /// Size of the VF doorbell page mapping placed in the final 2 MiB slot of BAR1 on MMU V3.
+    pub const NV_BAR1_DOORBELL_BYTES: u64 = 0x0001_0000;
 }
 
 /// GSP (GPU System Processor) engine base and Falcon/RISC-V register offsets.

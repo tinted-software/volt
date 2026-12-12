@@ -15,6 +15,7 @@ pub mod radix3;
 pub mod rmapi;
 pub mod rpc;
 pub mod sequencer;
+pub mod vram;
 pub mod wpr;
 
 pub use fmc::{
