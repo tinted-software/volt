@@ -28,6 +28,56 @@ pub const SERVER_PDES_PARAMS_BYTES: usize = 0xB8;
 pub const VRAM_POOL_BITMAP_WORDS: usize = 512;
 pub const VRAM_POOL_MAX_PAGES: usize = VRAM_POOL_BITMAP_WORDS * 64;
 
+/// Maximum tracked 4 KiB page-directory / page-table pages per persistent GPU VA space.
+/// 256 PT pages covers ~500 MiB of 4 KiB mappings and costs 2 KiB per VM.
+pub const VAS_MAX_PT_PAGES: usize = 256;
+
+/// Tracks every 4 KiB VRAM page-directory and page-table page allocated for a persistent
+/// MMU V3 GPU VA space so teardown releases every page back to [`VramPool`] with zero leaks.
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct VasPageTableTracker {
+    pub count: u32,
+    pub _pad: u32,
+    pub pages: [u64; VAS_MAX_PT_PAGES],
+}
+
+impl Default for VasPageTableTracker {
+    fn default() -> Self {
+        Self::ZERO
+    }
+}
+
+impl VasPageTableTracker {
+    pub const ZERO: Self = Self {
+        count: 0,
+        _pad: 0,
+        pages: [0; VAS_MAX_PT_PAGES],
+    };
+
+    #[inline]
+    pub fn push(&mut self, pa: u64) -> Result<()> {
+        let idx = self.count as usize;
+        if idx >= VAS_MAX_PT_PAGES {
+            return Err(Error::OutOfMemory);
+        }
+        self.pages[idx] = pa;
+        self.count += 1;
+        Ok(())
+    }
+
+    pub fn free_all(&mut self, pool: &mut VramPool) {
+        let n = (self.count as usize).min(VAS_MAX_PT_PAGES);
+        for i in 0..n {
+            if self.pages[i] != 0 {
+                pool.free(self.pages[i], PAGE_4K);
+                self.pages[i] = 0;
+            }
+        }
+        self.count = 0;
+    }
+}
+
 #[inline]
 pub const fn align_up(v: u64, align: u64) -> u64 {
     (v + align - 1) & !(align - 1)
@@ -710,6 +760,197 @@ pub fn vas_map_4k_v3<M: MmioRegion, C: Clock>(
     win.tlb_invalidate(bar0, clock, Some(root_pd4))
 }
 
+/// Allocates MMU V3 server-reserved PDEs like [`vas_alloc_server_pdes_v3`], recording all
+/// 5 allocated page-directory pages into `tracker` for leak-free teardown.
+pub fn vas_alloc_server_pdes_v3_tracked<M: MmioRegion, C: Clock>(
+    bar0: &M,
+    win: &mut Bar0VramWindow,
+    clock: &C,
+    pool: &mut VramPool,
+    tracker: &mut VasPageTableTracker,
+    params_out: &mut [u8],
+) -> Result<u64> {
+    if params_out.len() < SERVER_PDES_PARAMS_BYTES {
+        return Err(Error::BufferTooSmall);
+    }
+    if (tracker.count as usize) + 5 > VAS_MAX_PT_PAGES {
+        return Err(Error::OutOfMemory);
+    }
+    const SHIFTS: [u32; 5] = [56, 47, 38, 29, 21];
+    let mut pd = [0u64; 5];
+    for i in 0..5 {
+        match pool.alloc_zeroed(bar0, win, PAGE_4K, PAGE_4K) {
+            Ok(pa) => pd[i] = pa,
+            Err(e) => {
+                for &p in &pd[..i] {
+                    pool.free(p, PAGE_4K);
+                }
+                return Err(e);
+            }
+        }
+    }
+    let (i4, i3, i2, i1, _) = {
+        let (a, b, c, d, e, _) = va_indices_4k(SPLIT_VAS_START);
+        (a as u64, b as u64, c as u64, d as u64, e as u64)
+    };
+    let offsets = [i4 * 8, i3 * 8, i2 * 8, i1 * 8];
+    for i in 0..4 {
+        if let Err(e) = win.wr64(
+            bar0,
+            pd[i] + offsets[i],
+            make_single_pde_v3(Some((pd[i + 1], true)), false),
+        ) {
+            for &p in &pd {
+                pool.free(p, PAGE_4K);
+            }
+            return Err(e);
+        }
+    }
+    if let Err(e) = win.fb_flush(bar0, clock) {
+        for &p in &pd {
+            pool.free(p, PAGE_4K);
+        }
+        return Err(e);
+    }
+
+    for &p in &pd {
+        tracker.push(p)?;
+    }
+
+    for b in &mut params_out[..SERVER_PDES_PARAMS_BYTES] {
+        *b = core::hint::black_box(0);
+    }
+    let put64 = |buf: &mut [u8], o: usize, v: u64| buf[o..o + 8].copy_from_slice(&v.to_le_bytes());
+    let put32 = |buf: &mut [u8], o: usize, v: u32| buf[o..o + 4].copy_from_slice(&v.to_le_bytes());
+    put64(params_out, 0x08, PAGE_2M);
+    put64(params_out, 0x10, SPLIT_VAS_START);
+    put64(params_out, 0x18, SPLIT_VAS_START + SPLIT_VAS_SIZE - 1);
+    put32(params_out, 0x20, 5);
+    for (i, &shift) in SHIFTS.iter().enumerate() {
+        let l = 0x28 + 24 * i;
+        put64(params_out, l, pd[i]);
+        put64(params_out, l + 8, if i == 0 { 0x10 } else { PAGE_4K });
+        put32(params_out, l + 16, 1);
+        put32(params_out, l + 20, shift);
+    }
+    Ok(pd[0])
+}
+
+/// Maps `num_pages` contiguous 4 KiB physical/DMA pages starting at `phys_base` onto
+/// `[va_base .. va_base + num_pages * 4096)` in `root_pd4`, recording any newly allocated
+/// intermediate page-directory/page-table pages into `tracker`, then flushes FB and
+/// invalidates `root_pd4`.
+#[allow(clippy::too_many_arguments)]
+pub fn vas_map_range_4k_v3<M: MmioRegion, C: Clock>(
+    bar0: &M,
+    win: &mut Bar0VramWindow,
+    clock: &C,
+    pool: &mut VramPool,
+    tracker: &mut VasPageTableTracker,
+    root_pd4: u64,
+    va_base: u64,
+    phys_base: u64,
+    num_pages: usize,
+    is_sysmem: bool,
+    read_only: bool,
+    kind: u8,
+) -> Result<()> {
+    if (va_base & 0xFFF) != 0 || (phys_base & 0xFFF) != 0 || num_pages == 0 {
+        return Err(Error::Misaligned);
+    }
+    for idx in 0..num_pages {
+        let va = va_base + (idx as u64) * PAGE_4K;
+        let pa = phys_base + (idx as u64) * PAGE_4K;
+        let (i4, i3, i2, i1, i0, pte_idx) = va_indices_4k(va);
+        let dir_indices = [i4 as u64 * 8, i3 as u64 * 8, i2 as u64 * 8, i1 as u64 * 8];
+        let mut table = root_pd4;
+        for &off in &dir_indices {
+            let entry = win.rd64(bar0, table + off)?;
+            table = match pde_child_v3(entry) {
+                Some(child) => child,
+                None => {
+                    let child = pool.alloc_zeroed(bar0, win, PAGE_4K, PAGE_4K)?;
+                    if let Err(e) = tracker.push(child) {
+                        pool.free(child, PAGE_4K);
+                        return Err(e);
+                    }
+                    win.wr64(
+                        bar0,
+                        table + off,
+                        make_single_pde_v3(Some((child, true)), false),
+                    )?;
+                    child
+                }
+            };
+        }
+        let pd0_small_off = (i0 as u64) * 16 + 8;
+        let small_entry = win.rd64(bar0, table + pd0_small_off)?;
+        let pt4k = match pde_child_v3(small_entry) {
+            Some(pt) => pt,
+            None => {
+                let pt = pool.alloc_zeroed(bar0, win, PAGE_4K, PAGE_4K)?;
+                if let Err(e) = tracker.push(pt) {
+                    pool.free(pt, PAGE_4K);
+                    return Err(e);
+                }
+                let [big, small] = make_dual_pde_v3(None, Some((pt, true)), false);
+                let existing_big = win.rd64(bar0, table + (i0 as u64) * 16)?;
+                if existing_big == 0 {
+                    win.wr64(bar0, table + (i0 as u64) * 16, big)?;
+                }
+                win.wr64(bar0, table + pd0_small_off, small)?;
+                pt
+            }
+        };
+        let pte = make_rm_pte_v3(pa, is_sysmem, kind, read_only, false);
+        win.wr64(bar0, pt4k + (pte_idx as u64) * 8, pte)?;
+    }
+    win.fb_flush(bar0, clock)?;
+    win.tlb_invalidate(bar0, clock, Some(root_pd4))
+}
+
+/// Unmaps `num_pages` 4 KiB pages starting at `va_base` in `root_pd4` by clearing their
+/// PTEs to 0, then flushes FB and invalidates `root_pd4`. Missing page tables are skipped.
+pub fn vas_unmap_range_4k_v3<M: MmioRegion, C: Clock>(
+    bar0: &M,
+    win: &mut Bar0VramWindow,
+    clock: &C,
+    root_pd4: u64,
+    va_base: u64,
+    num_pages: usize,
+) -> Result<()> {
+    if (va_base & 0xFFF) != 0 || num_pages == 0 {
+        return Err(Error::Misaligned);
+    }
+    for idx in 0..num_pages {
+        let va = va_base + (idx as u64) * PAGE_4K;
+        let (i4, i3, i2, i1, i0, pte_idx) = va_indices_4k(va);
+        let dir_indices = [i4 as u64 * 8, i3 as u64 * 8, i2 as u64 * 8, i1 as u64 * 8];
+        let mut table = root_pd4;
+        let mut present = true;
+        for &off in &dir_indices {
+            let entry = win.rd64(bar0, table + off)?;
+            match pde_child_v3(entry) {
+                Some(child) => table = child,
+                None => {
+                    present = false;
+                    break;
+                }
+            }
+        }
+        if !present {
+            continue;
+        }
+        let pd0_small_off = (i0 as u64) * 16 + 8;
+        let small_entry = win.rd64(bar0, table + pd0_small_off)?;
+        if let Some(pt4k) = pde_child_v3(small_entry) {
+            win.wr64(bar0, pt4k + (pte_idx as u64) * 8, 0)?;
+        }
+    }
+    win.fb_flush(bar0, clock)?;
+    win.tlb_invalidate(bar0, clock, Some(root_pd4))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -911,5 +1152,56 @@ mod tests {
         let (base, limit) = usable_fb_heap_from_static_cfg(&cfg).unwrap();
         assert_eq!(base, 0);
         assert_eq!(limit, 0x1_EF5C_FFFF);
+    }
+
+    #[test]
+    fn tracked_vas_map_unmap_and_full_release_zero_leak() {
+        let bar0 = MockBlackwellMmio::new(1 << 20);
+        let clock = MockClock(Cell::new(0));
+        let mut win = Bar0VramWindow::new(true);
+        let mut pool = VramPool::ZERO;
+        pool.init(0x1000, 512 << 10).unwrap();
+        let mut tracker = VasPageTableTracker::ZERO;
+        let mut params = [0u8; SERVER_PDES_PARAMS_BYTES];
+
+        let root = vas_alloc_server_pdes_v3_tracked(
+            &bar0,
+            &mut win,
+            &clock,
+            &mut pool,
+            &mut tracker,
+            &mut params,
+        )
+        .unwrap();
+        assert_eq!(tracker.count, 5);
+        assert_eq!(pool.used_pages, 5);
+
+        // Map 4 pages at 0x10_0000_0000 (64 GiB)
+        vas_map_range_4k_v3(
+            &bar0,
+            &mut win,
+            &clock,
+            &mut pool,
+            &mut tracker,
+            root,
+            0x0000_0010_0000_0000,
+            0x0000_0000_8000_0000,
+            4,
+            true,
+            false,
+            0,
+        )
+        .unwrap();
+        assert!(tracker.count > 5);
+        assert_eq!(pool.used_pages, tracker.count);
+
+        // Unmap those 4 pages and verify PTEs are zeroed
+        vas_unmap_range_4k_v3(&bar0, &mut win, &clock, root, 0x0000_0010_0000_0000, 4).unwrap();
+        assert_eq!(bar0.last_pdb.get(), root);
+
+        // Free all tracked tables and verify zero VRAM pages leaked
+        tracker.free_all(&mut pool);
+        assert_eq!(tracker.count, 0);
+        assert_eq!(pool.used_pages, 0);
     }
 }

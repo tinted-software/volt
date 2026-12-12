@@ -314,7 +314,18 @@ struct volt_ce_dma_result {
 
 /* ---- /dev/volt_nv UAPI (mirrors volt-nv-hw/src/uapi.rs, keep in sync) ---- */
 #define VOLT_NV_UAPI_MAJOR 1
-#define VOLT_NV_UAPI_MINOR 0
+#define VOLT_NV_UAPI_MINOR 1
+#define VOLT_USER_VA_MIN 0x0000001000000000ULL
+#define VOLT_USER_VA_MAX 0x000000FFFFFFF000ULL
+#define VOLT_VM_BIND_OP_MAP 1U
+#define VOLT_VM_BIND_OP_UNMAP 2U
+#define VOLT_VM_BIND_FLAG_READONLY (1U << 0)
+#define VOLT_ENGINE_CE 0U
+#define VOLT_SUBMIT_FLAG_SYNC (1U << 0)
+#define VOLT_SUBMIT_MAX_ENTRIES 32U
+#define VOLT_VAS_MAX_PT_PAGES 256U
+#define VOLT_MAX_VMS 8
+#define VOLT_MAX_CHANNELS 8
 #define VOLT_MEM_FLAG_VRAM 1U
 #define VOLT_MEM_FLAG_SYSMEM 2U
 #define VOLT_MEM_FLAG_CACHED 4U
@@ -389,6 +400,62 @@ struct volt_uapi_ce_copy {
 	u32 _pad;
 };
 
+struct volt_uapi_vm_bind {
+	u32 op;
+	u32 flags;
+	u32 handle;
+	u32 vm_id;
+	u64 gpu_va;
+	u64 obj_offset;
+	u64 size;
+	u64 _reserved;
+};
+
+struct volt_uapi_channel_create {
+	u32 engine_type;
+	u32 vm_id;
+	u32 flags;
+	u32 channel_id;
+	u32 engine_class;
+	u32 subchannel;
+	u32 work_submit_token;
+	u32 gpfifo_entries;
+	u64 _reserved[2];
+};
+
+struct volt_uapi_channel_destroy {
+	u32 channel_id;
+	u32 _pad;
+};
+
+struct volt_uapi_pushbuf_entry {
+	u64 gpu_va;
+	u32 dwords;
+	u32 flags;
+};
+
+struct volt_uapi_submit {
+	u32 channel_id;
+	u32 flags;
+	u32 num_entries;
+	u32 timeout_ms;
+	u64 entries_ptr;
+	u64 fence;
+	u64 completed_fence;
+	u32 elapsed_us;
+	u32 _pad;
+	u64 _reserved[1];
+};
+
+struct volt_uapi_wait {
+	u32 channel_id;
+	u32 timeout_ms;
+	u64 fence;
+	u64 completed_fence;
+	u32 elapsed_us;
+	u32 _pad;
+};
+
 struct volt_ce_copy_result {
 	u32 step;
 	u32 rm_status;
@@ -398,18 +465,82 @@ struct volt_ce_copy_result {
 	u32 elapsed_us;
 };
 
+struct volt_vas_pt_tracker {
+	u32 count;
+	u32 _pad;
+	u64 pages[VOLT_VAS_MAX_PT_PAGES];
+};
+
+struct volt_vm_state {
+	u8 active;
+	u8 slot;
+	u8 _pad[2];
+	u32 h_client;
+	u32 h_device;
+	u32 h_subdev;
+	u32 h_vaspace;
+	u64 vas_root;
+	struct volt_vas_pt_tracker pt_tracker;
+};
+
+struct volt_channel_state {
+	u8 active;
+	u8 slot;
+	u8 engine_type;
+	u8 _pad;
+	u32 vm_h_client;
+	u32 vm_h_device;
+	u32 vm_h_vaspace;
+	u32 h_group;
+	u32 h_notifier;
+	u32 h_userd;
+	u32 h_channel;
+	u32 h_engine;
+	u32 engine_class;
+	u32 subchannel;
+	u32 ce_index;
+	u32 runlist;
+	u32 chid;
+	u32 tsg;
+	u32 work_submit_token;
+	u32 gpfifo_entries;
+	u32 gp_put;
+	u32 _pad2;
+	u64 inst_vram;
+	u64 userd_vram;
+	u64 gpfifo_va;
+	u64 sema_va;
+	u64 fence_pb_va;
+	u64 notifier_va;
+	u64 next_fence;
+	u8 fence_gp_entries[64];
+};
+
 _Static_assert(sizeof(struct volt_uapi_query_device) == 160, "query size");
 _Static_assert(sizeof(struct volt_uapi_telemetry) == 64, "telemetry size");
 _Static_assert(sizeof(struct volt_uapi_mem_alloc) == 72, "mem_alloc size");
 _Static_assert(sizeof(struct volt_uapi_mem_free) == 8, "mem_free size");
 _Static_assert(sizeof(struct volt_uapi_ce_copy) == 40, "ce_copy size");
+_Static_assert(sizeof(struct volt_uapi_vm_bind) == 48, "vm_bind size");
+_Static_assert(sizeof(struct volt_uapi_channel_create) == 48, "channel_create size");
+_Static_assert(sizeof(struct volt_uapi_channel_destroy) == 8, "channel_destroy size");
+_Static_assert(sizeof(struct volt_uapi_pushbuf_entry) == 16, "pushbuf_entry size");
+_Static_assert(sizeof(struct volt_uapi_submit) == 56, "submit size");
+_Static_assert(sizeof(struct volt_uapi_wait) == 32, "wait size");
 _Static_assert(sizeof(struct volt_ce_copy_result) == 24, "ce_copy_result size");
+_Static_assert(sizeof(struct volt_vm_state) == 2088, "vm_state size");
+_Static_assert(sizeof(struct volt_channel_state) == 200, "channel_state size");
 
 #define VOLT_NV_IOCTL_QUERY_DEVICE _IOWR('V', 0, struct volt_uapi_query_device)
 #define VOLT_NV_IOCTL_TELEMETRY _IOWR('V', 1, struct volt_uapi_telemetry)
 #define VOLT_NV_IOCTL_MEM_ALLOC _IOWR('V', 2, struct volt_uapi_mem_alloc)
 #define VOLT_NV_IOCTL_MEM_FREE _IOW('V', 3, struct volt_uapi_mem_free)
 #define VOLT_NV_IOCTL_CE_COPY _IOWR('V', 4, struct volt_uapi_ce_copy)
+#define VOLT_NV_IOCTL_VM_BIND _IOWR('V', 5, struct volt_uapi_vm_bind)
+#define VOLT_NV_IOCTL_CHANNEL_CREATE _IOWR('V', 6, struct volt_uapi_channel_create)
+#define VOLT_NV_IOCTL_CHANNEL_DESTROY _IOW('V', 7, struct volt_uapi_channel_destroy)
+#define VOLT_NV_IOCTL_SUBMIT _IOWR('V', 8, struct volt_uapi_submit)
+#define VOLT_NV_IOCTL_WAIT _IOWR('V', 9, struct volt_uapi_wait)
 
 #define VOLT_MAX_ALLOCS 64
 
@@ -420,6 +551,21 @@ struct volt_uapi_alloc {
 	u64 size;	 /* page-rounded */
 	u64 dma_addr; /* sysmem DMA addr, or VRAM fb_pa */
 	void *cpu;	  /* sysmem only */
+};
+
+struct volt_uapi_vm {
+	bool used;
+	struct file *owner;
+	struct volt_vm_state state;
+};
+
+struct volt_uapi_channel {
+	bool used;
+	struct file *owner;
+	u32 vm_slot;
+	u8 *buf_cpu;
+	dma_addr_t buf_dma;
+	struct volt_channel_state state;
 };
 
 extern int volt_nv_linux_query_telemetry(const struct volt_linux_hal_ops *ops,
@@ -448,6 +594,59 @@ extern int volt_nv_linux_ce_copy(const struct volt_linux_hal_ops *ops,
 				 u8 dst_is_vidmem, u64 dst_dma, u32 size,
 				 u32 timeout_ms,
 				 struct volt_ce_copy_result *out);
+extern int volt_nv_linux_vm_create(const struct volt_linux_hal_ops *ops,
+				   u8 *shared_q_cpu, size_t shared_q_bytes,
+				   u8 *elem_buf, size_t elem_buf_bytes,
+				   u8 *rpc_scratch, size_t rpc_scratch_bytes,
+				   struct volt_vram_pool *pool,
+				   struct volt_gsp_init_summary *gsp_state,
+				   u32 vm_slot, struct volt_vm_state *out_vm,
+				   u32 *out_rm_status);
+extern int volt_nv_linux_vm_destroy(const struct volt_linux_hal_ops *ops,
+				    u8 *shared_q_cpu, size_t shared_q_bytes,
+				    u8 *elem_buf, size_t elem_buf_bytes,
+				    struct volt_vram_pool *pool,
+				    struct volt_gsp_init_summary *gsp_state,
+				    struct volt_vm_state *vm);
+extern int volt_nv_linux_vm_bind(const struct volt_linux_hal_ops *ops,
+				 struct volt_vram_pool *pool,
+				 struct volt_vm_state *vm,
+				 u8 is_unmap, u8 is_sysmem, u8 read_only,
+				 u64 gpu_va, u64 phys_base, u64 size);
+extern int volt_nv_linux_channel_create(const struct volt_linux_hal_ops *ops,
+					u8 *shared_q_cpu, size_t shared_q_bytes,
+					u8 *elem_buf, size_t elem_buf_bytes,
+					u8 *rpc_scratch, size_t rpc_scratch_bytes,
+					u8 *ch_buf_cpu, u64 ch_buf_dma,
+					size_t ch_buf_bytes, u32 ce_index,
+					u32 runlist, struct volt_vram_pool *pool,
+					struct volt_gsp_init_summary *gsp_state,
+					struct volt_vm_state *vm, u32 ch_slot,
+					u32 engine_type,
+					struct volt_channel_state *out_ch,
+					u32 *out_rm_status);
+extern int volt_nv_linux_channel_destroy(const struct volt_linux_hal_ops *ops,
+					 u8 *shared_q_cpu, size_t shared_q_bytes,
+					 u8 *elem_buf, size_t elem_buf_bytes,
+					 u8 *ch_buf_cpu, size_t ch_buf_bytes,
+					 struct volt_vram_pool *pool,
+					 struct volt_gsp_init_summary *gsp_state,
+					 struct volt_vm_state *vm,
+					 struct volt_channel_state *ch);
+extern int volt_nv_linux_channel_submit(const struct volt_linux_hal_ops *ops,
+					void (*doorbell_ring)(void *ctx, u32 token),
+					void *doorbell_ctx, u8 *ch_buf_cpu,
+					size_t ch_buf_bytes,
+					struct volt_channel_state *ch,
+					const struct volt_uapi_pushbuf_entry *entries,
+					u32 num_entries, u8 sync, u32 timeout_ms,
+					u64 *out_fence, u64 *out_completed,
+					u32 *out_elapsed_us);
+extern int volt_nv_linux_channel_wait(const struct volt_linux_hal_ops *ops,
+				      u8 *ch_buf_cpu, size_t ch_buf_bytes,
+				      const struct volt_channel_state *ch,
+				      u64 target_fence, u32 timeout_ms,
+				      u64 *out_completed, u32 *out_elapsed_us);
 
 struct volt_fmc_boot_result {
 	u32 br_retcode;
@@ -631,6 +830,8 @@ struct volt_nv_priv {
 	struct mutex uapi_lock;
 	bool misc_registered;
 	struct volt_uapi_alloc allocs[VOLT_MAX_ALLOCS];
+	struct volt_uapi_vm vms[VOLT_MAX_VMS];
+	struct volt_uapi_channel channels[VOLT_MAX_CHANNELS];
 	u64 vram_bytes;
 	u8 arch_id;
 	u8 impl_id;
@@ -1357,6 +1558,86 @@ static int volt_uapi_open(struct inode *inode, struct file *file)
 	return 0;
 }
 
+static struct volt_uapi_vm *volt_uapi_get_or_create_vm(struct volt_nv_priv *priv,
+						       struct file *file,
+						       int *out_ret)
+{
+	int i, free_idx = -1;
+	u32 rm_st = 0;
+	int ret;
+
+	for (i = 0; i < VOLT_MAX_VMS; i++) {
+		if (priv->vms[i].used && priv->vms[i].owner == file) {
+			*out_ret = 0;
+			return &priv->vms[i];
+		}
+		if (!priv->vms[i].used && free_idx < 0)
+			free_idx = i;
+	}
+	if (free_idx < 0) {
+		*out_ret = -ENOMEM;
+		return NULL;
+	}
+	if (!priv->gsp_running || !priv->bar1_state.active || !priv->cmdq_cpu ||
+	    !priv->elem_buf || !priv->rpc_scratch) {
+		*out_ret = -ENODEV;
+		return NULL;
+	}
+	memset(&priv->vms[free_idx], 0, sizeof(priv->vms[free_idx]));
+	ret = volt_nv_linux_vm_create(&priv->hal_ops, priv->cmdq_cpu, priv->cmdq_bytes,
+				      priv->elem_buf, VOLT_ELEM_BUF_BYTES,
+				      priv->rpc_scratch, VOLT_RPC_SCRATCH_BYTES,
+				      &priv->vram_pool, &priv->init_sum, (u32)free_idx,
+				      &priv->vms[free_idx].state, &rm_st);
+	if (ret) {
+		dev_err(&priv->pdev->dev,
+			"volt_nv: vm_create slot=%d failed ret=%d rm_status=0x%x\n",
+			free_idx, ret, rm_st);
+		*out_ret = ret;
+		return NULL;
+	}
+	priv->vms[free_idx].owner = file;
+	priv->vms[free_idx].used = true;
+	*out_ret = 0;
+	return &priv->vms[free_idx];
+}
+
+static void volt_uapi_destroy_channel_locked(struct volt_nv_priv *priv,
+					     struct volt_uapi_channel *ch)
+{
+	struct volt_uapi_vm *vm;
+
+	if (!ch->used)
+		return;
+	vm = (ch->vm_slot < VOLT_MAX_VMS) ? &priv->vms[ch->vm_slot] : NULL;
+	if (priv->gsp_running && priv->cmdq_cpu && priv->elem_buf && vm) {
+		volt_nv_linux_channel_destroy(&priv->hal_ops, priv->cmdq_cpu,
+					      priv->cmdq_bytes, priv->elem_buf,
+					      VOLT_ELEM_BUF_BYTES, ch->buf_cpu,
+					      64 * 1024, &priv->vram_pool,
+					      &priv->init_sum, &vm->state, &ch->state);
+	}
+	if (ch->buf_cpu) {
+		dma_free_coherent(&priv->pdev->dev, 64 * 1024, ch->buf_cpu, ch->buf_dma);
+		ch->buf_cpu = NULL;
+	}
+	memset(ch, 0, sizeof(*ch));
+}
+
+static void volt_uapi_destroy_vm_locked(struct volt_nv_priv *priv,
+					struct volt_uapi_vm *vm)
+{
+	if (!vm->used)
+		return;
+	if (priv->gsp_running && priv->cmdq_cpu && priv->elem_buf) {
+		volt_nv_linux_vm_destroy(&priv->hal_ops, priv->cmdq_cpu,
+					 priv->cmdq_bytes, priv->elem_buf,
+					 VOLT_ELEM_BUF_BYTES, &priv->vram_pool,
+					 &priv->init_sum, &vm->state);
+	}
+	memset(vm, 0, sizeof(*vm));
+}
+
 static int volt_uapi_release(struct inode *inode, struct file *file)
 {
 	struct volt_nv_priv *priv = file->private_data;
@@ -1365,6 +1646,17 @@ static int volt_uapi_release(struct inode *inode, struct file *file)
 	if (!priv)
 		return 0;
 	mutex_lock(&priv->uapi_lock);
+	/* 1. Destroy persistent channels owned by this fd before VM and buffers. */
+	for (i = 0; i < VOLT_MAX_CHANNELS; i++) {
+		if (priv->channels[i].used && priv->channels[i].owner == file)
+			volt_uapi_destroy_channel_locked(priv, &priv->channels[i]);
+	}
+	/* 2. Destroy fd's GPU VM (releases RM client + all tracked VAS page tables). */
+	for (i = 0; i < VOLT_MAX_VMS; i++) {
+		if (priv->vms[i].used && priv->vms[i].owner == file)
+			volt_uapi_destroy_vm_locked(priv, &priv->vms[i]);
+	}
+	/* 3. Free remaining buffer allocations owned by this fd. */
 	for (i = 0; i < VOLT_MAX_ALLOCS; i++) {
 		struct volt_uapi_alloc *a = &priv->allocs[i];
 
@@ -1608,6 +1900,221 @@ out:
 	return ret;
 }
 
+static int volt_uapi_vm_bind(struct volt_nv_priv *priv, struct file *file, unsigned long arg)
+{
+	struct volt_uapi_vm_bind b;
+	struct volt_uapi_vm *vm;
+	int ret = 0;
+
+	if (copy_from_user(&b, (void __user *)arg, sizeof(b)))
+		return -EFAULT;
+	if (b.vm_id != 0 || b.size == 0 || b.size > (64ULL << 20) ||
+	    (b.gpu_va & ~PAGE_MASK) != 0 || (b.size & ~PAGE_MASK) != 0 ||
+	    b.gpu_va < VOLT_USER_VA_MIN || b.gpu_va + b.size < b.gpu_va ||
+	    b.gpu_va + b.size > VOLT_USER_VA_MAX + PAGE_SIZE)
+		return -EINVAL;
+	if (b.op != VOLT_VM_BIND_OP_MAP && b.op != VOLT_VM_BIND_OP_UNMAP)
+		return -EINVAL;
+
+	mutex_lock(&priv->uapi_lock);
+	vm = volt_uapi_get_or_create_vm(priv, file, &ret);
+	if (!vm)
+		goto out;
+	if (b.op == VOLT_VM_BIND_OP_MAP) {
+		struct volt_uapi_alloc *a = volt_uapi_find(priv, b.handle);
+
+		if (!a || a->owner != file || (b.obj_offset & ~PAGE_MASK) != 0 ||
+		    b.obj_offset + b.size < b.obj_offset || b.obj_offset + b.size > a->size) {
+			ret = -EINVAL;
+			goto out;
+		}
+		ret = volt_nv_linux_vm_bind(&priv->hal_ops, &priv->vram_pool, &vm->state,
+					    0, a->is_vram ? 0 : 1,
+					    (b.flags & VOLT_VM_BIND_FLAG_READONLY) ? 1 : 0,
+					    b.gpu_va, a->dma_addr + b.obj_offset, b.size);
+	} else {
+		ret = volt_nv_linux_vm_bind(&priv->hal_ops, &priv->vram_pool, &vm->state,
+					    1, 0, 0, b.gpu_va, 0, b.size);
+	}
+out:
+	mutex_unlock(&priv->uapi_lock);
+	return ret;
+}
+
+static int volt_uapi_channel_create(struct volt_nv_priv *priv, struct file *file,
+				    unsigned long arg)
+{
+	struct volt_uapi_channel_create c;
+	struct volt_uapi_vm *vm;
+	struct volt_uapi_channel *ch = NULL;
+	int i, ch_slot = -1, ret = 0;
+	u32 rm_st = 0;
+
+	if (copy_from_user(&c, (void __user *)arg, sizeof(c)))
+		return -EFAULT;
+	if (c.vm_id != 0 || c.flags != 0)
+		return -EINVAL;
+	if (c.engine_type != VOLT_ENGINE_CE)
+		return -EOPNOTSUPP;
+
+	mutex_lock(&priv->uapi_lock);
+	if (!priv->ce_ready || !priv->doorbell_map || !priv->gsp_running) {
+		ret = -ENODEV;
+		goto out;
+	}
+	vm = volt_uapi_get_or_create_vm(priv, file, &ret);
+	if (!vm)
+		goto out;
+	for (i = 0; i < VOLT_MAX_CHANNELS; i++) {
+		if (!priv->channels[i].used) {
+			ch_slot = i;
+			ch = &priv->channels[i];
+			break;
+		}
+	}
+	if (!ch) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	memset(ch, 0, sizeof(*ch));
+	ch->buf_cpu = dma_alloc_coherent(&priv->pdev->dev, 64 * 1024, &ch->buf_dma, GFP_KERNEL);
+	if (!ch->buf_cpu) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	memset(ch->buf_cpu, 0, 64 * 1024);
+	ret = volt_nv_linux_channel_create(&priv->hal_ops, priv->cmdq_cpu, priv->cmdq_bytes,
+					   priv->elem_buf, VOLT_ELEM_BUF_BYTES,
+					   priv->rpc_scratch, VOLT_RPC_SCRATCH_BYTES,
+					   ch->buf_cpu, (u64)ch->buf_dma, 64 * 1024,
+					   priv->ce_index, priv->ce_runlist, &priv->vram_pool,
+					   &priv->init_sum, &vm->state, (u32)ch_slot,
+					   c.engine_type, &ch->state, &rm_st);
+	if (ret) {
+		dev_err(&priv->pdev->dev,
+			"volt_nv: channel_create slot=%d failed ret=%d rm_status=0x%x\n",
+			ch_slot, ret, rm_st);
+		dma_free_coherent(&priv->pdev->dev, 64 * 1024, ch->buf_cpu, ch->buf_dma);
+		memset(ch, 0, sizeof(*ch));
+		goto out;
+	}
+	ch->owner = file;
+	ch->vm_slot = vm->state.slot;
+	ch->used = true;
+
+	c.channel_id = (u32)ch_slot + 1;
+	c.engine_class = ch->state.engine_class;
+	c.subchannel = ch->state.subchannel;
+	c.work_submit_token = ch->state.work_submit_token;
+	c.gpfifo_entries = ch->state.gpfifo_entries;
+	if (copy_to_user((void __user *)arg, &c, sizeof(c))) {
+		volt_uapi_destroy_channel_locked(priv, ch);
+		ret = -EFAULT;
+	}
+out:
+	mutex_unlock(&priv->uapi_lock);
+	return ret;
+}
+
+static int volt_uapi_channel_destroy(struct volt_nv_priv *priv, struct file *file,
+				     unsigned long arg)
+{
+	struct volt_uapi_channel_destroy d;
+	struct volt_uapi_channel *ch;
+	int ret = 0;
+
+	if (copy_from_user(&d, (void __user *)arg, sizeof(d)))
+		return -EFAULT;
+	if (d.channel_id == 0 || d.channel_id > VOLT_MAX_CHANNELS)
+		return -EINVAL;
+
+	mutex_lock(&priv->uapi_lock);
+	ch = &priv->channels[d.channel_id - 1];
+	if (!ch->used || ch->owner != file) {
+		ret = -EINVAL;
+	} else {
+		volt_uapi_destroy_channel_locked(priv, ch);
+	}
+	mutex_unlock(&priv->uapi_lock);
+	return ret;
+}
+
+static int volt_uapi_submit(struct volt_nv_priv *priv, struct file *file, unsigned long arg)
+{
+	struct volt_uapi_submit s;
+	struct volt_uapi_pushbuf_entry entries[VOLT_SUBMIT_MAX_ENTRIES];
+	struct volt_uapi_channel *ch;
+	u64 fence = 0, completed = 0;
+	u32 elapsed_us = 0;
+	int ret;
+
+	if (copy_from_user(&s, (void __user *)arg, sizeof(s)))
+		return -EFAULT;
+	if (s.channel_id == 0 || s.channel_id > VOLT_MAX_CHANNELS ||
+	    s.num_entries == 0 || s.num_entries > VOLT_SUBMIT_MAX_ENTRIES ||
+	    s.entries_ptr == 0)
+		return -EINVAL;
+	if (copy_from_user(entries, (const void __user *)(uintptr_t)s.entries_ptr,
+			   s.num_entries * sizeof(entries[0])))
+		return -EFAULT;
+
+	mutex_lock(&priv->uapi_lock);
+	ch = &priv->channels[s.channel_id - 1];
+	if (!ch->used || ch->owner != file || !ch->buf_cpu || !priv->doorbell_map) {
+		ret = -EINVAL;
+		goto out;
+	}
+	ret = volt_nv_linux_channel_submit(&priv->hal_ops, volt_bar1_doorbell_ring,
+					   priv->doorbell_map, ch->buf_cpu, 64 * 1024,
+					   &ch->state, entries, s.num_entries,
+					   (s.flags & VOLT_SUBMIT_FLAG_SYNC) ? 1 : 0,
+					   s.timeout_ms, &fence, &completed, &elapsed_us);
+	if (ret && ret != -EBUSY)
+		dev_err(&priv->pdev->dev,
+			"volt_nv: submit ch=%u ret=%d fence=%llu completed=%llu %u us\n",
+			s.channel_id, ret, (unsigned long long)fence,
+			(unsigned long long)completed, elapsed_us);
+	s.fence = fence;
+	s.completed_fence = completed;
+	s.elapsed_us = elapsed_us;
+	if (copy_to_user((void __user *)arg, &s, sizeof(s)) && ret == 0)
+		ret = -EFAULT;
+out:
+	mutex_unlock(&priv->uapi_lock);
+	return ret;
+}
+
+static int volt_uapi_wait(struct volt_nv_priv *priv, struct file *file, unsigned long arg)
+{
+	struct volt_uapi_wait w;
+	struct volt_uapi_channel *ch;
+	u64 completed = 0;
+	u32 elapsed_us = 0;
+	int ret;
+
+	if (copy_from_user(&w, (void __user *)arg, sizeof(w)))
+		return -EFAULT;
+	if (w.channel_id == 0 || w.channel_id > VOLT_MAX_CHANNELS)
+		return -EINVAL;
+
+	mutex_lock(&priv->uapi_lock);
+	ch = &priv->channels[w.channel_id - 1];
+	if (!ch->used || ch->owner != file || !ch->buf_cpu) {
+		ret = -EINVAL;
+		goto out;
+	}
+	ret = volt_nv_linux_channel_wait(&priv->hal_ops, ch->buf_cpu, 64 * 1024,
+					 &ch->state, w.fence, w.timeout_ms,
+					 &completed, &elapsed_us);
+	w.completed_fence = completed;
+	w.elapsed_us = elapsed_us;
+	if (copy_to_user((void __user *)arg, &w, sizeof(w)) && ret == 0)
+		ret = -EFAULT;
+out:
+	mutex_unlock(&priv->uapi_lock);
+	return ret;
+}
+
 static long volt_uapi_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
 	struct volt_nv_priv *priv = file->private_data;
@@ -1623,6 +2130,16 @@ static long volt_uapi_ioctl(struct file *file, unsigned int cmd, unsigned long a
 		return volt_uapi_mem_free(priv, arg);
 	case VOLT_NV_IOCTL_CE_COPY:
 		return volt_uapi_ce_copy(priv, arg);
+	case VOLT_NV_IOCTL_VM_BIND:
+		return volt_uapi_vm_bind(priv, file, arg);
+	case VOLT_NV_IOCTL_CHANNEL_CREATE:
+		return volt_uapi_channel_create(priv, file, arg);
+	case VOLT_NV_IOCTL_CHANNEL_DESTROY:
+		return volt_uapi_channel_destroy(priv, file, arg);
+	case VOLT_NV_IOCTL_SUBMIT:
+		return volt_uapi_submit(priv, file, arg);
+	case VOLT_NV_IOCTL_WAIT:
+		return volt_uapi_wait(priv, file, arg);
 	default:
 		return -ENOTTY;
 	}
@@ -1787,6 +2304,10 @@ static void volt_nv_pci_remove(struct pci_dev *pdev)
 
 		if (priv->misc_registered)
 			misc_deregister(&priv->miscdev);
+		for (ai = 0; ai < VOLT_MAX_CHANNELS; ai++)
+			volt_uapi_destroy_channel_locked(priv, &priv->channels[ai]);
+		for (ai = 0; ai < VOLT_MAX_VMS; ai++)
+			volt_uapi_destroy_vm_locked(priv, &priv->vms[ai]);
 		for (ai = 0; ai < VOLT_MAX_ALLOCS; ai++) {
 			struct volt_uapi_alloc *a = &priv->allocs[ai];
 

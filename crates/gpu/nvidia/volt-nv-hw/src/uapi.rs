@@ -13,7 +13,7 @@
 /// UAPI major version: bumped on incompatible changes.
 pub const VOLT_NV_UAPI_MAJOR: u16 = 1;
 /// UAPI minor version: bumped on backwards-compatible additions.
-pub const VOLT_NV_UAPI_MINOR: u16 = 0;
+pub const VOLT_NV_UAPI_MINOR: u16 = 1;
 
 /// ioctl type magic (`'V'`).
 pub const VOLT_NV_IOCTL_TYPE: u32 = 0x56;
@@ -65,6 +65,22 @@ pub const VOLT_NV_IOCTL_MEM_ALLOC: u32 = ioctl_iowr(VOLT_NV_IOCTL_TYPE, 2, 72);
 pub const VOLT_NV_IOCTL_MEM_FREE: u32 = ioctl_iow(VOLT_NV_IOCTL_TYPE, 3, 8);
 /// `CeCopy` ioctl number.
 pub const VOLT_NV_IOCTL_CE_COPY: u32 = ioctl_iowr(VOLT_NV_IOCTL_TYPE, 4, 40);
+/// `VmBind` ioctl number (UAPI v1.1).
+pub const VOLT_NV_IOCTL_VM_BIND: u32 = ioctl_iowr(VOLT_NV_IOCTL_TYPE, 5, 48);
+/// `ChannelCreate` ioctl number (UAPI v1.1).
+pub const VOLT_NV_IOCTL_CHANNEL_CREATE: u32 = ioctl_iowr(VOLT_NV_IOCTL_TYPE, 6, 48);
+/// `ChannelDestroy` ioctl number (UAPI v1.1).
+pub const VOLT_NV_IOCTL_CHANNEL_DESTROY: u32 = ioctl_iow(VOLT_NV_IOCTL_TYPE, 7, 8);
+/// `Submit` ioctl number (UAPI v1.1).
+pub const VOLT_NV_IOCTL_SUBMIT: u32 = ioctl_iowr(VOLT_NV_IOCTL_TYPE, 8, 56);
+/// `Wait` ioctl number (UAPI v1.1).
+pub const VOLT_NV_IOCTL_WAIT: u32 = ioctl_iowr(VOLT_NV_IOCTL_TYPE, 9, 32);
+
+/// Safe 40-bit userspace GPU virtual address range for [`VmBind`]
+/// (disjoint from GSP-RM split-VAS `[0x1_0000_0000..0x1_2000_0000)` and kernel internal
+/// channel VAs `[0x8_0000_0000..0x9_0000_0000)`).
+pub const VOLT_USER_VA_MIN: u64 = 0x0000_0010_0000_0000;
+pub const VOLT_USER_VA_MAX: u64 = 0x0000_00FF_FFFF_F000;
 
 /// Answers the device's identity and supported UAPI version (`VOLT_NV_IOCTL_QUERY_DEVICE`).
 ///
@@ -218,6 +234,139 @@ pub struct CeCopy {
 
 const _: () = assert!(core::mem::size_of::<CeCopy>() == 40);
 
+/// `VmBind::op`: map `[obj_offset .. obj_offset + size)` of `handle` at `gpu_va`.
+pub const VM_BIND_OP_MAP: u32 = 1;
+/// `VmBind::op`: unmap `[gpu_va .. gpu_va + size)`.
+pub const VM_BIND_OP_UNMAP: u32 = 2;
+/// `VmBind::flags`: map pages read-only in the GPU MMU.
+pub const VM_BIND_FLAG_READONLY: u32 = 1 << 0;
+
+/// Maps or unmaps a [`MemAlloc`] buffer in the fd's persistent GPU VA space
+/// (`VOLT_NV_IOCTL_VM_BIND`, UAPI v1.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(C)]
+pub struct VmBind {
+    pub op: u32,
+    pub flags: u32,
+    /// Buffer handle from [`MemAlloc`] (required for `VM_BIND_OP_MAP`, 0 for `UNMAP`).
+    pub handle: u32,
+    /// Reserved VM id (`0` selects the open fd's default GPU VA space).
+    pub vm_id: u32,
+    /// 4 KiB-aligned GPU virtual address in `[VOLT_USER_VA_MIN..VOLT_USER_VA_MAX]`.
+    pub gpu_va: u64,
+    /// 4 KiB-aligned byte offset into `handle` (for `MAP`).
+    pub obj_offset: u64,
+    /// 4 KiB-aligned byte length (`> 0`).
+    pub size: u64,
+    pub _reserved: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<VmBind>() == 48);
+
+/// `ChannelCreate::engine_type`: hardware Copy Engine (`0xCAB5` on GB20x).
+pub const ENGINE_CE: u32 = 0;
+/// `ChannelCreate::engine_type`: Graphics 3D engine (reserved for GR bring-up).
+pub const ENGINE_GR: u32 = 1;
+/// `ChannelCreate::engine_type`: Compute engine (reserved for GR bring-up).
+pub const ENGINE_COMPUTE: u32 = 2;
+
+/// Creates a persistent scheduled GPFIFO channel bound to the fd's GPU VA space
+/// (`VOLT_NV_IOCTL_CHANNEL_CREATE`, UAPI v1.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(C)]
+pub struct ChannelCreate {
+    pub engine_type: u32,
+    /// Reserved VM id (`0` = fd default VM).
+    pub vm_id: u32,
+    pub flags: u32,
+    // outputs
+    pub channel_id: u32,
+    /// Hardware engine class id bound to this channel (e.g. `0xCAB5` for GB20x CE).
+    pub engine_class: u32,
+    /// Hardware subchannel index for this engine (e.g. `4` for CE).
+    pub subchannel: u32,
+    pub work_submit_token: u32,
+    /// GPFIFO ring capacity in entries (e.g. `256`).
+    pub gpfifo_entries: u32,
+    pub _reserved: [u64; 2],
+}
+
+const _: () = assert!(core::mem::size_of::<ChannelCreate>() == 48);
+
+/// Destroys a persistent channel created by [`ChannelCreate`]
+/// (`VOLT_NV_IOCTL_CHANNEL_DESTROY`, UAPI v1.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(C)]
+pub struct ChannelDestroy {
+    pub channel_id: u32,
+    pub _pad: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<ChannelDestroy>() == 8);
+
+/// `Submit::flags`: wait synchronously until the submitted fence completes.
+pub const SUBMIT_FLAG_SYNC: u32 = 1 << 0;
+/// `PushbufEntry::flags`: set `GP_ENTRY1_SYNC_WAIT` before fetching this pushbuffer.
+pub const PUSHBUF_FLAG_SYNC_WAIT: u32 = 1 << 0;
+/// Maximum GPFIFO pushbuffer entries per [`Submit`] ioctl.
+pub const SUBMIT_MAX_ENTRIES: usize = 32;
+
+/// One pushbuffer span in GPU virtual address space for [`Submit`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(C)]
+pub struct PushbufEntry {
+    /// 4-byte-aligned GPU VA (mapped via [`VmBind`], `< 1 TiB`).
+    pub gpu_va: u64,
+    /// Number of 32-bit method words (`1 .. 0x20_0000`).
+    pub dwords: u32,
+    pub flags: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<PushbufEntry>() == 16);
+
+/// Submits one or more pushbuffer spans to a persistent GPFIFO channel, appends a
+/// kernel host fence release (`WFI + SYS_MEMBAR + 64-bit SEM_RELEASE`), rings the
+/// BAR1 doorbell, and optionally waits for completion (`VOLT_NV_IOCTL_SUBMIT`, UAPI v1.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(C)]
+pub struct Submit {
+    pub channel_id: u32,
+    pub flags: u32,
+    pub num_entries: u32,
+    /// Sync wait timeout in ms when `SUBMIT_FLAG_SYNC` is set (`0` = 5000 ms).
+    pub timeout_ms: u32,
+    /// Userspace pointer to `[PushbufEntry; num_entries]`.
+    pub entries_ptr: u64,
+    // outputs
+    /// Monotonically increasing fence assigned to this submission.
+    pub fence: u64,
+    /// Latest completed fence observed on this channel.
+    pub completed_fence: u64,
+    /// Elapsed wait time in microseconds (when `SUBMIT_FLAG_SYNC` is set).
+    pub elapsed_us: u32,
+    pub _pad: u32,
+    pub _reserved: [u64; 1],
+}
+
+const _: () = assert!(core::mem::size_of::<Submit>() == 56);
+
+/// Polls or waits for a channel's hardware fence semaphore to reach `fence`
+/// (`VOLT_NV_IOCTL_WAIT`, UAPI v1.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(C)]
+pub struct Wait {
+    pub channel_id: u32,
+    /// `0` = non-blocking poll; `> 0` = wait up to `timeout_ms` milliseconds.
+    pub timeout_ms: u32,
+    pub fence: u64,
+    // outputs
+    pub completed_fence: u64,
+    pub elapsed_us: u32,
+    pub _pad: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<Wait>() == 32);
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -234,5 +383,15 @@ mod tests {
         assert_eq!(VOLT_NV_IOCTL_MEM_FREE, 0x4008_5603);
         // _IOWR('V', 4, 40)
         assert_eq!(VOLT_NV_IOCTL_CE_COPY, 0xC028_5604);
+        // _IOWR('V', 5, 48)
+        assert_eq!(VOLT_NV_IOCTL_VM_BIND, 0xC030_5605);
+        // _IOWR('V', 6, 48)
+        assert_eq!(VOLT_NV_IOCTL_CHANNEL_CREATE, 0xC030_5606);
+        // _IOW('V', 7, 8)
+        assert_eq!(VOLT_NV_IOCTL_CHANNEL_DESTROY, 0x4008_5607);
+        // _IOWR('V', 8, 56)
+        assert_eq!(VOLT_NV_IOCTL_SUBMIT, 0xC038_5608);
+        // _IOWR('V', 9, 32)
+        assert_eq!(VOLT_NV_IOCTL_WAIT, 0xC020_5609);
     }
 }

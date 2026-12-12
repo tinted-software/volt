@@ -62,8 +62,33 @@ pub const USERD_BYTES: u64 = 0x0200;
 /// `Nvca6fControl.GPPut` byte offset inside USERD (`clca6f.h`).
 pub const USERD_GP_PUT_OFFSET: u64 = 0x008C;
 
+/// Host GPFIFO subchannel (`0`, `NVCA6F` / `NVC86F` methods).
+pub const SUBCH_HOST: u32 = 0;
 /// Fixed hardware Copy Engine subchannel (`NVA06F_SUBCHANNEL_COPY_ENGINE = 4`).
 pub const SUBCH_CE: u32 = 4;
+
+/// `NVCA6F` / `NVC86F` host GPFIFO methods (`clca6f.h`, `clc86f.h`).
+pub const HOST_METHOD_MEM_OP_C: u32 = 0x0030;
+pub const HOST_METHOD_MEM_OP_D: u32 = 0x0034;
+pub const HOST_METHOD_SEM_ADDR_LO: u32 = 0x005C;
+pub const HOST_METHOD_SEM_ADDR_HI: u32 = 0x0060;
+pub const HOST_METHOD_SEM_PAYLOAD_LO: u32 = 0x0064;
+pub const HOST_METHOD_SEM_PAYLOAD_HI: u32 = 0x0068;
+pub const HOST_METHOD_SEM_EXECUTE: u32 = 0x006C;
+pub const HOST_METHOD_WFI: u32 = 0x0078;
+
+/// `NVC86F_MEM_OP_C_MEMBAR_TYPE_SYS_MEMBAR` (`0`).
+pub const HOST_MEM_OP_C_SYS_MEMBAR: u32 = 0;
+/// `NVC86F_MEM_OP_D_OPERATION_MEMBAR` (`5 << 27`).
+pub const HOST_MEM_OP_D_OP_MEMBAR: u32 = 5 << 27;
+/// `NVC86F_WFI_SCOPE_ALL` (`1`).
+pub const HOST_WFI_SCOPE_ALL: u32 = 1;
+/// `NVCA6F_SEM_EXECUTE_OPERATION_RELEASE` (`1`).
+pub const HOST_SEM_EXECUTE_RELEASE: u32 = 1;
+/// `NVC56F_SEM_EXECUTE_PAYLOAD_SIZE_64BIT` (`1 << 24`).
+pub const HOST_SEM_EXECUTE_PAYLOAD_64BIT: u32 = 1 << 24;
+/// `NVCA6F_GP_ENTRY1_SYNC_WAIT` (`1 << 31`).
+pub const GP_ENTRY1_SYNC_WAIT: u32 = 1 << 31;
 
 /// `NVC8B5` / `NVCAB5` Copy Engine methods (`clc8b5.h`, `clcab5.h`, `clca6f.h`).
 pub const METHOD_SET_OBJECT: u32 = 0x0000;
@@ -301,9 +326,38 @@ pub const fn method_inc(subch: u32, method_byte_addr: u32, count: u32) -> u32 {
 /// Encodes one 64-bit `NVCA6F_GP_ENTRY` (`clca6f.h`, `LEVEL_MAIN = 0`).
 #[inline]
 pub const fn encode_gpfifo_entry(pb_gpu_va: u64, dwords: u32) -> [u32; 2] {
+    encode_gpfifo_entry_flags(pb_gpu_va, dwords, false)
+}
+
+/// Encodes one 64-bit `NVCA6F_GP_ENTRY` with optional `GP_ENTRY1_SYNC_WAIT`.
+#[inline]
+pub const fn encode_gpfifo_entry_flags(pb_gpu_va: u64, dwords: u32, sync_wait: bool) -> [u32; 2] {
     let gp0 = (pb_gpu_va as u32) & !3;
-    let gp1 = (((pb_gpu_va >> 32) as u32) & 0xFF) | ((dwords & 0x1F_FFFF) << 10);
+    let gp1 = (((pb_gpu_va >> 32) as u32) & 0xFF)
+        | ((dwords & 0x1F_FFFF) << 10)
+        | if sync_wait { GP_ENTRY1_SYNC_WAIT } else { 0 };
     [gp0, gp1]
+}
+
+/// Encodes an engine-independent `NVCA6F` host pushbuffer that waits for all prior
+/// engine work (`WFI_SCOPE_ALL`), flushes GPU writes to sysmem (`SYS_MEMBAR`), and
+/// releases a 64-bit fence semaphore at `sema_va`. Returns dwords written (11).
+pub fn encode_host_fence_release_push(out: &mut [u32], sema_va: u64, fence: u64) -> Result<usize> {
+    if out.len() < 11 {
+        return Err(Error::BufferTooSmall);
+    }
+    out[0] = method_inc(SUBCH_HOST, HOST_METHOD_WFI, 1);
+    out[1] = HOST_WFI_SCOPE_ALL;
+    out[2] = method_inc(SUBCH_HOST, HOST_METHOD_MEM_OP_C, 2);
+    out[3] = HOST_MEM_OP_C_SYS_MEMBAR;
+    out[4] = HOST_MEM_OP_D_OP_MEMBAR;
+    out[5] = method_inc(SUBCH_HOST, HOST_METHOD_SEM_ADDR_LO, 5);
+    out[6] = sema_va as u32;
+    out[7] = (sema_va >> 32) as u32;
+    out[8] = fence as u32;
+    out[9] = (fence >> 32) as u32;
+    out[10] = HOST_SEM_EXECUTE_RELEASE | HOST_SEM_EXECUTE_PAYLOAD_64BIT;
+    Ok(11)
 }
 
 /// Encodes a Copy Engine (`0xCAB5`) pushbuffer performing two virtual-addressed DMA copies
@@ -524,5 +578,24 @@ mod tests {
         let gp = encode_gpfifo_entry(0x0010_0000_0000, dwords as u32);
         assert_eq!(gp[0], 0);
         assert_eq!(gp[1], 0x10 | ((dwords as u32) << 10));
+
+        let mut fpb = [0u32; 16];
+        let fn_dw =
+            encode_host_fence_release_push(&mut fpb, 0x0000_0008_0000_1000, 0x0000_0001_0000_0042)
+                .unwrap();
+        assert_eq!(fn_dw, 11);
+        assert_eq!(fpb[1], HOST_WFI_SCOPE_ALL);
+        assert_eq!(fpb[4], HOST_MEM_OP_D_OP_MEMBAR);
+        assert_eq!(fpb[6], 0x0000_1000);
+        assert_eq!(fpb[7], 0x0000_0008);
+        assert_eq!(fpb[8], 0x0000_0042);
+        assert_eq!(fpb[9], 0x0000_0001);
+        assert_eq!(
+            fpb[10],
+            HOST_SEM_EXECUTE_RELEASE | HOST_SEM_EXECUTE_PAYLOAD_64BIT
+        );
+
+        let gp_sync = encode_gpfifo_entry_flags(0x0000_0010_0000_0000, 11, true);
+        assert_eq!(gp_sync[1] & GP_ENTRY1_SYNC_WAIT, GP_ENTRY1_SYNC_WAIT);
     }
 }

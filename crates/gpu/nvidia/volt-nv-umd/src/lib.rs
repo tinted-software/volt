@@ -8,7 +8,10 @@
 
 use volt_core::Result;
 use volt_gpu::{GpuCaps, GpuUmd, GpuVendor};
-use volt_nv_hw::uapi::{CeCopy, MemAlloc, MemFree, QueryDevice, Telemetry};
+use volt_nv_hw::uapi::{
+    CeCopy, ChannelCreate, ChannelDestroy, MemAlloc, MemFree, QueryDevice, Submit, Telemetry,
+    VmBind, Wait,
+};
 
 /// Abstract transport between userspace ICDs and the kernel driver (DRM ioctl, OSDev IPC, or mock).
 pub trait KmdTransport {
@@ -17,6 +20,11 @@ pub trait KmdTransport {
     fn mem_alloc(&self, a: &mut MemAlloc) -> Result<()>;
     fn mem_free(&self, f: &MemFree) -> Result<()>;
     fn ce_copy(&self, c: &mut CeCopy) -> Result<()>;
+    fn vm_bind(&self, b: &VmBind) -> Result<()>;
+    fn channel_create(&self, c: &mut ChannelCreate) -> Result<()>;
+    fn channel_destroy(&self, d: &ChannelDestroy) -> Result<()>;
+    fn submit(&self, s: &mut Submit) -> Result<()>;
+    fn wait(&self, w: &mut Wait) -> Result<()>;
 }
 
 /// High-level userspace GPU device handle consumed by `volt-vk` and `volt-gl`.
@@ -27,7 +35,7 @@ pub struct UmdDevice<T: KmdTransport> {
 }
 
 impl<T: KmdTransport> UmdDevice<T> {
-    pub fn open(mut transport: T) -> Result<Self> {
+    pub fn open(transport: T) -> Result<Self> {
         let mut info = QueryDevice::default();
         info.uapi_major = volt_nv_hw::uapi::VOLT_NV_UAPI_MAJOR;
         info.uapi_minor = volt_nv_hw::uapi::VOLT_NV_UAPI_MINOR;
@@ -58,6 +66,31 @@ impl<T: KmdTransport> UmdDevice<T> {
     #[inline]
     pub fn ce_copy(&self, c: &mut CeCopy) -> Result<()> {
         self.transport.ce_copy(c)
+    }
+
+    #[inline]
+    pub fn vm_bind(&self, b: &VmBind) -> Result<()> {
+        self.transport.vm_bind(b)
+    }
+
+    #[inline]
+    pub fn channel_create(&self, c: &mut ChannelCreate) -> Result<()> {
+        self.transport.channel_create(c)
+    }
+
+    #[inline]
+    pub fn channel_destroy(&self, d: &ChannelDestroy) -> Result<()> {
+        self.transport.channel_destroy(d)
+    }
+
+    #[inline]
+    pub fn submit(&self, s: &mut Submit) -> Result<()> {
+        self.transport.submit(s)
+    }
+
+    #[inline]
+    pub fn wait(&self, w: &mut Wait) -> Result<()> {
+        self.transport.wait(w)
     }
 }
 

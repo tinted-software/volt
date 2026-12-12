@@ -3767,6 +3767,1173 @@ pub unsafe extern "C" fn volt_nv_linux_boot_fmc(
     0
 }
 
+// ============================================================================
+// Persistent GPU VA Space (`VM_BIND`) + Persistent GPFIFO Channels (`UAPI v1.1`)
+// ============================================================================
+
+/// Persistent per-fd GPU VA space state (`#[repr(C)]`, kept in sync with `volt_nv_shim.c`).
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct VoltVmState {
+    pub active: u8,
+    pub slot: u8,
+    pub _pad: [u8; 2],
+    pub h_client: u32,
+    pub h_device: u32,
+    pub h_subdev: u32,
+    pub h_vaspace: u32,
+    pub vas_root: u64,
+    pub pt_tracker: volt_nv_gsp::vram::VasPageTableTracker,
+}
+
+const _: () = assert!(core::mem::size_of::<VoltVmState>() == 2088);
+
+/// Persistent scheduled GPFIFO channel state (`#[repr(C)]`, kept in sync with `volt_nv_shim.c`).
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct VoltChannelState {
+    pub active: u8,
+    pub slot: u8,
+    pub engine_type: u8,
+    pub _pad: u8,
+    pub vm_h_client: u32,
+    pub vm_h_device: u32,
+    pub vm_h_vaspace: u32,
+    pub h_group: u32,
+    pub h_notifier: u32,
+    pub h_userd: u32,
+    pub h_channel: u32,
+    pub h_engine: u32,
+    pub engine_class: u32,
+    pub subchannel: u32,
+    pub ce_index: u32,
+    pub runlist: u32,
+    pub chid: u32,
+    pub tsg: u32,
+    pub work_submit_token: u32,
+    pub gpfifo_entries: u32,
+    pub gp_put: u32,
+    pub _pad2: u32,
+    pub inst_vram: u64,
+    pub userd_vram: u64,
+    pub gpfifo_va: u64,
+    pub sema_va: u64,
+    pub fence_pb_va: u64,
+    pub notifier_va: u64,
+    pub next_fence: u64,
+    /// Number of GPFIFO entries consumed by each in-flight fence slot (`fence & 63`).
+    pub fence_gp_entries: [u8; 64],
+}
+
+const _: () = assert!(core::mem::size_of::<VoltChannelState>() == 200);
+
+/// Kernel internal VA base for persistent channel GPFIFO / semaphore / notifier pages
+/// (disjoint from GSP-RM `SPLIT_VAS` `[0x1_0000_0000..0x1_2000_0000)` and userspace
+/// `VOLT_USER_VA_MIN = 0x10_0000_0000`).
+const PERSISTENT_CHAN_VA_BASE: u64 = 0x0000_0008_0000_0000;
+const PERSISTENT_CHAN_VA_STRIDE: u64 = 0x0020_0000;
+const PERSISTENT_GPFIFO_ENTRIES: u32 = 256;
+
+fn attach_rm_client<'a>(
+    hal: &LinuxHal,
+    shared_q: &'a mut [u8],
+    st: &VoltGspInitSummary,
+) -> core::result::Result<(volt_nv_gsp::rmapi::GspRmClient, SharedQueueMem<'a>), i32> {
+    use volt_nv_gsp::msgq::*;
+    use volt_nv_gsp::rmapi::GspRmClient;
+
+    const CMD_PAGES: usize = 64;
+    const STAT_PAGES: usize = 128;
+    const CMDQ_OFF: usize = 4096;
+    const CMDQ_LEN: usize = CMD_PAGES * 4096;
+    const STATQ_OFF: usize = CMDQ_OFF + CMDQ_LEN;
+    const STATQ_LEN: usize = STAT_PAGES * 4096;
+    if shared_q.len() < STATQ_OFF + STATQ_LEN {
+        return Err(-22);
+    }
+    let mut mq = MsgqV2::new();
+    let tx_hdr = MsgqTxHeaderV2::new(CMDQ_LEN as u32, ELEMENT_SIZE_MIN, ELEMENT_SIZE_MIN);
+    let mut regs = MmioMsgqRegs(hal.bar0());
+    let live_tx_tail = regs.read(gsp_queue_tail(0));
+    if mq.tx_attach(
+        tx_hdr,
+        gsp_queue_head(0),
+        gsp_queue_tail(0),
+        st.cmdq_write_ptr,
+        live_tx_tail,
+    ) != 0
+    {
+        return Err(-22);
+    }
+    let mut hdr_bytes = [0u8; MsgqTxHeaderV2::SIZE];
+    unsafe {
+        let src = shared_q.as_ptr().add(STATQ_OFF);
+        for (i, b) in hdr_bytes.iter_mut().enumerate() {
+            *b = core::ptr::read_volatile(src.add(i));
+        }
+    }
+    let Ok(their) = MsgqTxHeaderV2::decode(&mut volt_core::ByteView::new(&hdr_bytes)) else {
+        return Err(-5);
+    };
+    if mq.rx_attach(
+        &their,
+        STATQ_LEN as u32,
+        ELEMENT_SIZE_MIN,
+        gsp_msgq_head(0),
+        gsp_msgq_tail(0),
+        st.msgq_read_ptr,
+    ) != 0
+    {
+        return Err(-5);
+    }
+    let mem = SharedQueueMem {
+        shared_q,
+        cmdq_off: CMDQ_OFF,
+        cmdq_len: CMDQ_LEN,
+        statq_off: STATQ_OFF,
+        statq_len: STATQ_LEN,
+    };
+    Ok((GspRmClient::new(mq, st.rpc_seq), mem))
+}
+
+fn sync_rm_client(
+    hal: &LinuxHal,
+    client: &volt_nv_gsp::rmapi::GspRmClient,
+    st: &mut VoltGspInitSummary,
+) {
+    use volt_nv_gsp::msgq::*;
+    let mut regs = MmioMsgqRegs(hal.bar0());
+    st.cmdq_read_ptr = regs.read(gsp_queue_tail(0));
+    st.cmdq_write_ptr = client.mq.tx_write_ptr();
+    st.msgq_read_ptr = client.mq.rx_read_ptr();
+    st.msgq_write_ptr = regs.read(gsp_msgq_head(0));
+    st.rpc_seq = client.next_seq;
+}
+
+/// Creates a persistent GPU VA space (`NV01_ROOT`, `NV01_DEVICE_0`, `NV20_SUBDEVICE_0`,
+/// `FERMI_VASPACE_A`, and MMU V3 server-reserved PDEs tracked in `out_vm.pt_tracker`).
+///
+/// # Safety
+/// All non-null pointers must be valid for their declared buffer sizes.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn volt_nv_linux_vm_create(
+    ops: *const VoltLinuxHalOps,
+    shared_q_cpu: *mut u8,
+    shared_q_bytes: usize,
+    elem_buf: *mut u8,
+    elem_buf_bytes: usize,
+    rpc_scratch: *mut u8,
+    rpc_scratch_bytes: usize,
+    pool: *mut volt_nv_gsp::vram::VramPool,
+    gsp_state: *mut VoltGspInitSummary,
+    vm_slot: u32,
+    out_vm: *mut VoltVmState,
+    out_rm_status: *mut u32,
+) -> i32 {
+    use volt_nv_gsp::ce::*;
+    use volt_nv_gsp::msgq::*;
+    use volt_nv_gsp::vram::*;
+
+    if ops.is_null()
+        || shared_q_cpu.is_null()
+        || elem_buf.is_null()
+        || rpc_scratch.is_null()
+        || pool.is_null()
+        || gsp_state.is_null()
+        || out_vm.is_null()
+        || elem_buf_bytes < ELEMENT_SIZE_MAX as usize
+        || rpc_scratch_bytes < 8192
+        || vm_slot >= 32
+    {
+        return -22;
+    }
+
+    let hal = LinuxHal::new(unsafe { *ops });
+    let shared_q = unsafe { core::slice::from_raw_parts_mut(shared_q_cpu, shared_q_bytes) };
+    let staging = unsafe { core::slice::from_raw_parts_mut(elem_buf, ELEMENT_SIZE_MAX as usize) };
+    let scratch = unsafe { core::slice::from_raw_parts_mut(rpc_scratch, 8192) };
+    let (rpc_buf, param_buf) = scratch.split_at_mut(4096);
+    let pool_ref = unsafe { &mut *pool };
+    let st = unsafe { &mut *gsp_state };
+    let vm = unsafe { &mut *out_vm };
+
+    let (mut client, mut mem) = match attach_rm_client(&hal, shared_q, st) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let mut regs = MmioMsgqRegs(hal.bar0());
+    let mut win = Bar0VramWindow::new(true);
+    const TIMEOUT_MS: u32 = 2000;
+
+    let h_client = 0xC1E1_0000u32 + vm_slot;
+    let h_device = 0xCAF1_0000u32 + vm_slot;
+    let h_subdev = 0xCAF2_0000u32 + vm_slot;
+    let h_vaspace = 0xBAB1_0000u32 + vm_slot;
+
+    vm.active = 0;
+    vm.slot = vm_slot as u8;
+    vm._pad = [0; 2];
+    vm.h_client = h_client;
+    vm.h_device = h_device;
+    vm.h_subdev = h_subdev;
+    vm.h_vaspace = h_vaspace;
+    vm.vas_root = 0;
+    vm.pt_tracker = VasPageTableTracker::ZERO;
+    if !out_rm_status.is_null() {
+        unsafe { *out_rm_status = 0 };
+    }
+
+    let mut client_allocated = false;
+    let mut rm_st_out = 0u32;
+
+    let ret: i32 = (|| -> i32 {
+        if encode_client_params(param_buf, h_client).is_err() {
+            return -22;
+        }
+        match client.rm_alloc(
+            &mut regs,
+            &mut mem,
+            hal.clock(),
+            staging,
+            rpc_buf,
+            h_client,
+            0,
+            h_client,
+            CLASS_ROOT,
+            &mut param_buf[..CLIENT_PARAMS_BYTES],
+            TIMEOUT_MS,
+        ) {
+            Ok(0) => client_allocated = true,
+            Ok(s) => {
+                rm_st_out = s;
+                return -5;
+            }
+            Err(_) => return -5,
+        }
+
+        if encode_device_params(param_buf, h_client).is_err() {
+            return -22;
+        }
+        match client.rm_alloc(
+            &mut regs,
+            &mut mem,
+            hal.clock(),
+            staging,
+            rpc_buf,
+            h_client,
+            h_client,
+            h_device,
+            CLASS_DEVICE,
+            &mut param_buf[..DEVICE_PARAMS_BYTES],
+            TIMEOUT_MS,
+        ) {
+            Ok(0) => {}
+            Ok(s) => {
+                rm_st_out = s;
+                return -5;
+            }
+            Err(_) => return -5,
+        }
+
+        if encode_subdevice_params(param_buf).is_err() {
+            return -22;
+        }
+        match client.rm_alloc(
+            &mut regs,
+            &mut mem,
+            hal.clock(),
+            staging,
+            rpc_buf,
+            h_client,
+            h_device,
+            h_subdev,
+            CLASS_SUBDEVICE,
+            &mut param_buf[..SUBDEVICE_PARAMS_BYTES],
+            TIMEOUT_MS,
+        ) {
+            Ok(0) => {}
+            Ok(s) => {
+                rm_st_out = s;
+                return -5;
+            }
+            Err(_) => return -5,
+        }
+
+        if encode_vaspace_params(param_buf).is_err() {
+            return -22;
+        }
+        match client.rm_alloc(
+            &mut regs,
+            &mut mem,
+            hal.clock(),
+            staging,
+            rpc_buf,
+            h_client,
+            h_device,
+            h_vaspace,
+            CLASS_VASPACE,
+            &mut param_buf[..VASPACE_PARAMS_BYTES],
+            TIMEOUT_MS,
+        ) {
+            Ok(0) => {}
+            Ok(s) => {
+                rm_st_out = s;
+                return -5;
+            }
+            Err(_) => return -5,
+        }
+
+        let root = match vas_alloc_server_pdes_v3_tracked(
+            hal.bar0(),
+            &mut win,
+            hal.clock(),
+            pool_ref,
+            &mut vm.pt_tracker,
+            &mut param_buf[..SERVER_PDES_PARAMS_BYTES],
+        ) {
+            Ok(r) => r,
+            Err(_) => return -12,
+        };
+        vm.vas_root = root;
+
+        match client.rm_control(
+            &mut regs,
+            &mut mem,
+            hal.clock(),
+            staging,
+            rpc_buf,
+            h_client,
+            h_vaspace,
+            CMD_VASPACE_COPY_SERVER_RESERVED_PDES,
+            &mut param_buf[..SERVER_PDES_PARAMS_BYTES],
+            TIMEOUT_MS,
+        ) {
+            Ok((0, _)) => {
+                vm.active = 1;
+                0
+            }
+            Ok((s, _)) => {
+                rm_st_out = s;
+                -5
+            }
+            Err(_) => -5,
+        }
+    })();
+
+    if ret != 0 {
+        if client_allocated {
+            let _ = client.rm_free(
+                &mut regs,
+                &mut mem,
+                hal.clock(),
+                staging,
+                h_client,
+                0,
+                h_client,
+                TIMEOUT_MS,
+            );
+        }
+        if vm.vas_root != 0 {
+            let _ = win.fb_flush(hal.bar0(), hal.clock());
+            let _ = win.tlb_invalidate(hal.bar0(), hal.clock(), Some(vm.vas_root));
+        }
+        vm.pt_tracker.free_all(pool_ref);
+        vm.vas_root = 0;
+        vm.active = 0;
+    }
+    if !out_rm_status.is_null() {
+        unsafe { *out_rm_status = rm_st_out };
+    }
+    sync_rm_client(&hal, &client, st);
+    ret
+}
+
+/// Destroys a persistent GPU VA space: frees the RM client hierarchy, flushes FB +
+/// invalidates the VA space TLB, and returns all tracked page-table pages to `pool`.
+///
+/// # Safety
+/// All pointers must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn volt_nv_linux_vm_destroy(
+    ops: *const VoltLinuxHalOps,
+    shared_q_cpu: *mut u8,
+    shared_q_bytes: usize,
+    elem_buf: *mut u8,
+    elem_buf_bytes: usize,
+    pool: *mut volt_nv_gsp::vram::VramPool,
+    gsp_state: *mut VoltGspInitSummary,
+    vm: *mut VoltVmState,
+) -> i32 {
+    use volt_nv_gsp::msgq::*;
+    use volt_nv_gsp::vram::*;
+
+    if ops.is_null()
+        || shared_q_cpu.is_null()
+        || elem_buf.is_null()
+        || pool.is_null()
+        || gsp_state.is_null()
+        || vm.is_null()
+        || elem_buf_bytes < ELEMENT_SIZE_MAX as usize
+    {
+        return -22;
+    }
+
+    let vm_ref = unsafe { &mut *vm };
+    if vm_ref.active == 0 {
+        return 0;
+    }
+    let hal = LinuxHal::new(unsafe { *ops });
+    let shared_q = unsafe { core::slice::from_raw_parts_mut(shared_q_cpu, shared_q_bytes) };
+    let staging = unsafe { core::slice::from_raw_parts_mut(elem_buf, ELEMENT_SIZE_MAX as usize) };
+    let pool_ref = unsafe { &mut *pool };
+    let st = unsafe { &mut *gsp_state };
+    let win = Bar0VramWindow::new(true);
+
+    let mut ret = 0i32;
+    if let Ok((mut client, mut mem)) = attach_rm_client(&hal, shared_q, st) {
+        let mut regs = MmioMsgqRegs(hal.bar0());
+        match client.rm_free(
+            &mut regs,
+            &mut mem,
+            hal.clock(),
+            staging,
+            vm_ref.h_client,
+            0,
+            vm_ref.h_client,
+            2000,
+        ) {
+            Ok(0) => {}
+            Ok(_) | Err(_) => ret = -5,
+        }
+        sync_rm_client(&hal, &client, st);
+    }
+    if vm_ref.vas_root != 0 {
+        let _ = win.fb_flush(hal.bar0(), hal.clock());
+        let _ = win.tlb_invalidate(hal.bar0(), hal.clock(), Some(vm_ref.vas_root));
+    }
+    if ret == 0 {
+        vm_ref.pt_tracker.free_all(pool_ref);
+    }
+    vm_ref.vas_root = 0;
+    vm_ref.active = 0;
+    ret
+}
+
+/// Maps or unmaps `[gpu_va .. gpu_va + size)` (4 KiB-aligned) inside a persistent GPU VA space.
+///
+/// # Safety
+/// `ops`, `pool`, and `vm` must be valid.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn volt_nv_linux_vm_bind(
+    ops: *const VoltLinuxHalOps,
+    pool: *mut volt_nv_gsp::vram::VramPool,
+    vm: *mut VoltVmState,
+    is_unmap: u8,
+    is_sysmem: u8,
+    read_only: u8,
+    gpu_va: u64,
+    phys_base: u64,
+    size: u64,
+) -> i32 {
+    use volt_nv_gsp::vram::*;
+
+    if ops.is_null()
+        || pool.is_null()
+        || vm.is_null()
+        || size == 0
+        || (size & 0xFFF) != 0
+        || (gpu_va & 0xFFF) != 0
+    {
+        return -22;
+    }
+    let vm_ref = unsafe { &mut *vm };
+    if vm_ref.active == 0 || vm_ref.vas_root == 0 {
+        return -19; // -ENODEV
+    }
+    let num_pages = (size >> 12) as usize;
+    let hal = LinuxHal::new(unsafe { *ops });
+    let pool_ref = unsafe { &mut *pool };
+    let mut win = Bar0VramWindow::new(true);
+
+    let r = if is_unmap != 0 {
+        vas_unmap_range_4k_v3(
+            hal.bar0(),
+            &mut win,
+            hal.clock(),
+            vm_ref.vas_root,
+            gpu_va,
+            num_pages,
+        )
+    } else {
+        if (phys_base & 0xFFF) != 0 {
+            return -22;
+        }
+        vas_map_range_4k_v3(
+            hal.bar0(),
+            &mut win,
+            hal.clock(),
+            pool_ref,
+            &mut vm_ref.pt_tracker,
+            vm_ref.vas_root,
+            gpu_va,
+            phys_base,
+            num_pages,
+            is_sysmem != 0,
+            read_only != 0,
+            0,
+        )
+    };
+    match r {
+        Ok(()) => 0,
+        Err(Error::OutOfMemory) => -12,
+        Err(Error::Misaligned) => -22,
+        Err(_) => -5,
+    }
+}
+
+/// Allocates and schedules a persistent Blackwell GPFIFO channel (`0xCA6F`) + engine
+/// object (`0xCAB5` for `ENGINE_CE`) bound to `vm`.
+///
+/// # Safety
+/// All non-null pointers must be valid (`ch_buf_bytes >= 64 KiB`, zeroed by caller).
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn volt_nv_linux_channel_create(
+    ops: *const VoltLinuxHalOps,
+    shared_q_cpu: *mut u8,
+    shared_q_bytes: usize,
+    elem_buf: *mut u8,
+    elem_buf_bytes: usize,
+    rpc_scratch: *mut u8,
+    rpc_scratch_bytes: usize,
+    ch_buf_cpu: *mut u8,
+    ch_buf_dma: u64,
+    ch_buf_bytes: usize,
+    ce_index: u32,
+    runlist: u32,
+    pool: *mut volt_nv_gsp::vram::VramPool,
+    gsp_state: *mut VoltGspInitSummary,
+    vm: *mut VoltVmState,
+    ch_slot: u32,
+    engine_type: u32,
+    out_ch: *mut VoltChannelState,
+    out_rm_status: *mut u32,
+) -> i32 {
+    use volt_nv_gsp::ce::*;
+    use volt_nv_gsp::msgq::*;
+    use volt_nv_gsp::vram::*;
+
+    if ops.is_null()
+        || shared_q_cpu.is_null()
+        || elem_buf.is_null()
+        || rpc_scratch.is_null()
+        || ch_buf_cpu.is_null()
+        || pool.is_null()
+        || gsp_state.is_null()
+        || vm.is_null()
+        || out_ch.is_null()
+        || elem_buf_bytes < ELEMENT_SIZE_MAX as usize
+        || rpc_scratch_bytes < 8192
+        || ch_buf_bytes < 64 * 1024
+        || ch_slot >= 16
+    {
+        return -22;
+    }
+    if engine_type != volt_nv_hw::uapi::ENGINE_CE {
+        return -95; // -EOPNOTSUPP (GR/Compute arrive in next step)
+    }
+
+    let vm_ref = unsafe { &mut *vm };
+    if vm_ref.active == 0 || vm_ref.vas_root == 0 {
+        return -19;
+    }
+
+    let hal = LinuxHal::new(unsafe { *ops });
+    let shared_q = unsafe { core::slice::from_raw_parts_mut(shared_q_cpu, shared_q_bytes) };
+    let staging = unsafe { core::slice::from_raw_parts_mut(elem_buf, ELEMENT_SIZE_MAX as usize) };
+    let scratch = unsafe { core::slice::from_raw_parts_mut(rpc_scratch, 8192) };
+    let (rpc_buf, param_buf) = scratch.split_at_mut(4096);
+    let ch_buf = unsafe { core::slice::from_raw_parts_mut(ch_buf_cpu, 64 * 1024) };
+    let pool_ref = unsafe { &mut *pool };
+    let st = unsafe { &mut *gsp_state };
+    let ch = unsafe { &mut *out_ch };
+
+    let (mut client, mut mem) = match attach_rm_client(&hal, shared_q, st) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let mut regs = MmioMsgqRegs(hal.bar0());
+    let mut win = Bar0VramWindow::new(true);
+    const TIMEOUT_MS: u32 = 2000;
+
+    let chid = 2u32 + ch_slot;
+    let tsg = 2u32 + ch_slot;
+    let base_va = PERSISTENT_CHAN_VA_BASE + (ch_slot as u64) * PERSISTENT_CHAN_VA_STRIDE;
+    let gpfifo_va = base_va;
+    let sema_va = base_va + 0x1000;
+    let fence_pb_va = base_va + 0x2000;
+    let notifier_va = base_va + 0x3000;
+    let h_group = 0xCAF3_0000u32 + ch_slot;
+    let h_notifier = 0xBAB2_0000u32 + ch_slot;
+    let h_userd = 0xBAB3_0000u32 + ch_slot;
+    let h_channel = 0xBAB4_0000u32 + ch_slot;
+    let h_engine = 0xBAB5_0000u32 + ch_slot;
+
+    *ch = VoltChannelState {
+        active: 0,
+        slot: ch_slot as u8,
+        engine_type: engine_type as u8,
+        _pad: 0,
+        vm_h_client: vm_ref.h_client,
+        vm_h_device: vm_ref.h_device,
+        vm_h_vaspace: vm_ref.h_vaspace,
+        h_group,
+        h_notifier,
+        h_userd,
+        h_channel,
+        h_engine,
+        engine_class: CLASS_COPY_GB20X,
+        subchannel: SUBCH_CE,
+        ce_index,
+        runlist,
+        chid,
+        tsg,
+        work_submit_token: work_submit_token_gb20x(runlist, chid),
+        gpfifo_entries: PERSISTENT_GPFIFO_ENTRIES,
+        gp_put: 0,
+        _pad2: 0,
+        inst_vram: 0,
+        userd_vram: 0,
+        gpfifo_va,
+        sema_va,
+        fence_pb_va,
+        notifier_va,
+        next_fence: 0,
+        fence_gp_entries: [0; 64],
+    };
+    if !out_rm_status.is_null() {
+        unsafe { *out_rm_status = 0 };
+    }
+
+    let mut inst_vram = 0u64;
+    let mut userd_vram = 0u64;
+    let mut mapped_ctrl = false;
+    let mut ch_allocated = false;
+    let mut rm_st_out = 0u32;
+
+    let ret: i32 = (|| -> i32 {
+        // 1. Fault-method buffer size.
+        let mut sz_buf = [0u8; 4];
+        let mthd_size = match client.rm_control(
+            &mut regs,
+            &mut mem,
+            hal.clock(),
+            staging,
+            rpc_buf,
+            st.static_cfg.internal_client,
+            st.static_cfg.internal_subdevice,
+            CMD_CE_GET_FAULT_METHOD_BUFFER_SIZE,
+            &mut sz_buf,
+            TIMEOUT_MS,
+        ) {
+            Ok((0, 4)) => {
+                let sz = u32::from_le_bytes(sz_buf);
+                if sz == 0 || sz as usize > 32 * 1024 {
+                    return -22;
+                }
+                sz
+            }
+            Ok((s, _)) => {
+                rm_st_out = s;
+                return -5;
+            }
+            Err(_) => return -5,
+        };
+
+        // 2. Allocate instance block + USERD from VramPool.
+        inst_vram = match pool_ref.alloc_zeroed(hal.bar0(), &mut win, 4096, 4096) {
+            Ok(p) => p,
+            Err(_) => return -12,
+        };
+        userd_vram = match pool_ref.alloc_zeroed(hal.bar0(), &mut win, 4096, 4096) {
+            Ok(p) => p,
+            Err(_) => return -12,
+        };
+        ch.inst_vram = inst_vram;
+        ch.userd_vram = userd_vram;
+
+        // 3. Map 4 control pages (GPFIFO, fence sema, fence PB ring, notifier) into VM.
+        if vas_map_range_4k_v3(
+            hal.bar0(),
+            &mut win,
+            hal.clock(),
+            pool_ref,
+            &mut vm_ref.pt_tracker,
+            vm_ref.vas_root,
+            gpfifo_va,
+            ch_buf_dma,
+            4,
+            true,
+            false,
+            0,
+        )
+        .is_err()
+        {
+            return -5;
+        }
+        mapped_ctrl = true;
+
+        // 4. Allocate BLACKWELL_CHANNEL_GPFIFO_B (0xCA6F).
+        let ch_cfg = ChannelAllocR620 {
+            h_error_notifier: h_notifier,
+            h_vaspace: vm_ref.h_vaspace,
+            h_userd,
+            h_phys_channel_group: h_group,
+            ce_index,
+            chid,
+            tsg,
+            gpfifo_va,
+            gpfifo_entries: PERSISTENT_GPFIFO_ENTRIES,
+            inst_vram,
+            userd_vram,
+            mthd_dma: ch_buf_dma + 0x8000,
+            mthd_size: u64::from(mthd_size),
+            notifier_dma: ch_buf_dma + 0x3000,
+            notifier_size: 0x30,
+        };
+        if encode_channel_params_r620(param_buf, &ch_cfg).is_err() {
+            return -22;
+        }
+        match client.rm_alloc(
+            &mut regs,
+            &mut mem,
+            hal.clock(),
+            staging,
+            rpc_buf,
+            vm_ref.h_client,
+            vm_ref.h_device,
+            h_channel,
+            CLASS_CHANNEL_GB20X,
+            &mut param_buf[..CHANNEL_ALLOC_BYTES_R620],
+            TIMEOUT_MS,
+        ) {
+            Ok(0) => ch_allocated = true,
+            Ok(s) => {
+                rm_st_out = s;
+                return -5;
+            }
+            Err(_) => return -5,
+        }
+
+        // 5. Allocate BLACKWELL_DMA_COPY_B (0xCAB5) under channel.
+        if encode_copy_params(param_buf, ce_index).is_err() {
+            return -22;
+        }
+        match client.rm_alloc(
+            &mut regs,
+            &mut mem,
+            hal.clock(),
+            staging,
+            rpc_buf,
+            vm_ref.h_client,
+            h_channel,
+            h_engine,
+            CLASS_COPY_GB20X,
+            &mut param_buf[..COPY_PARAMS_BYTES],
+            TIMEOUT_MS,
+        ) {
+            Ok(0) => {}
+            Ok(s) => {
+                rm_st_out = s;
+                return -5;
+            }
+            Err(_) => return -5,
+        }
+
+        // 6. Schedule channel once.
+        param_buf[0] = 1;
+        param_buf[1] = 0;
+        param_buf[2] = 0;
+        match client.rm_control(
+            &mut regs,
+            &mut mem,
+            hal.clock(),
+            staging,
+            rpc_buf,
+            vm_ref.h_client,
+            h_channel,
+            CMD_GPFIFO_SCHEDULE,
+            &mut param_buf[..SCHEDULE_PARAMS_BYTES],
+            TIMEOUT_MS,
+        ) {
+            Ok((0, _)) => {}
+            Ok((s, _)) => {
+                rm_st_out = s;
+                return -5;
+            }
+            Err(_) => return -5,
+        }
+
+        // 7. Write work-submit-token notifier.
+        let _ = write_work_submit_token_notifier(
+            &mut ch_buf[0x3000..0x3030],
+            hal.clock().now_ns(),
+            ch.work_submit_token,
+        );
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        ch.active = 1;
+        0
+    })();
+
+    if ret != 0 {
+        if ch_allocated {
+            let _ = client.rm_free(
+                &mut regs,
+                &mut mem,
+                hal.clock(),
+                staging,
+                vm_ref.h_client,
+                vm_ref.h_device,
+                h_channel,
+                TIMEOUT_MS,
+            );
+        }
+        if mapped_ctrl {
+            let _ = vas_unmap_range_4k_v3(
+                hal.bar0(),
+                &mut win,
+                hal.clock(),
+                vm_ref.vas_root,
+                gpfifo_va,
+                4,
+            );
+        }
+        if userd_vram != 0 {
+            pool_ref.free(userd_vram, 4096);
+        }
+        if inst_vram != 0 {
+            pool_ref.free(inst_vram, 4096);
+        }
+        ch.active = 0;
+    }
+    if !out_rm_status.is_null() {
+        unsafe { *out_rm_status = rm_st_out };
+    }
+    sync_rm_client(&hal, &client, st);
+    ret
+}
+
+/// Destroys a persistent channel: drains pending fences briefly, frees `h_channel` in
+/// GSP-RM, unmaps internal control pages, and frees `inst_vram` / `userd_vram`.
+///
+/// # Safety
+/// All pointers must be valid.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn volt_nv_linux_channel_destroy(
+    ops: *const VoltLinuxHalOps,
+    shared_q_cpu: *mut u8,
+    shared_q_bytes: usize,
+    elem_buf: *mut u8,
+    elem_buf_bytes: usize,
+    ch_buf_cpu: *mut u8,
+    ch_buf_bytes: usize,
+    pool: *mut volt_nv_gsp::vram::VramPool,
+    gsp_state: *mut VoltGspInitSummary,
+    vm: *mut VoltVmState,
+    ch: *mut VoltChannelState,
+) -> i32 {
+    use volt_nv_gsp::msgq::*;
+    use volt_nv_gsp::vram::*;
+
+    if ops.is_null()
+        || shared_q_cpu.is_null()
+        || elem_buf.is_null()
+        || pool.is_null()
+        || gsp_state.is_null()
+        || vm.is_null()
+        || ch.is_null()
+        || elem_buf_bytes < ELEMENT_SIZE_MAX as usize
+    {
+        return -22;
+    }
+    let ch_ref = unsafe { &mut *ch };
+    if ch_ref.active == 0 {
+        return 0;
+    }
+    let hal = LinuxHal::new(unsafe { *ops });
+    let vm_ref = unsafe { &mut *vm };
+
+    // Wait briefly (up to 500 ms) for any in-flight work before tearing down the channel.
+    if !ch_buf_cpu.is_null() && ch_buf_bytes >= 0x1008 && ch_ref.next_fence > 0 {
+        let sema_ptr = unsafe { ch_buf_cpu.add(0x1000).cast::<u64>() };
+        let deadline = hal.clock().now_ns().saturating_add(500_000_000);
+        while hal.clock().now_ns() < deadline {
+            core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+            if unsafe { core::ptr::read_volatile(sema_ptr) } >= ch_ref.next_fence {
+                break;
+            }
+            hal.clock().delay_us(20);
+        }
+    }
+
+    let shared_q = unsafe { core::slice::from_raw_parts_mut(shared_q_cpu, shared_q_bytes) };
+    let staging = unsafe { core::slice::from_raw_parts_mut(elem_buf, ELEMENT_SIZE_MAX as usize) };
+    let pool_ref = unsafe { &mut *pool };
+    let st = unsafe { &mut *gsp_state };
+    let mut win = Bar0VramWindow::new(true);
+
+    let mut free_ok = false;
+    if let Ok((mut client, mut mem)) = attach_rm_client(&hal, shared_q, st) {
+        let mut regs = MmioMsgqRegs(hal.bar0());
+        if let Ok(0) = client.rm_free(
+            &mut regs,
+            &mut mem,
+            hal.clock(),
+            staging,
+            ch_ref.vm_h_client,
+            ch_ref.vm_h_device,
+            ch_ref.h_channel,
+            2000,
+        ) {
+            free_ok = true;
+        }
+        sync_rm_client(&hal, &client, st);
+    }
+    if vm_ref.active != 0 && vm_ref.vas_root != 0 && ch_ref.gpfifo_va != 0 {
+        let _ = vas_unmap_range_4k_v3(
+            hal.bar0(),
+            &mut win,
+            hal.clock(),
+            vm_ref.vas_root,
+            ch_ref.gpfifo_va,
+            4,
+        );
+    }
+    if free_ok {
+        if ch_ref.userd_vram != 0 {
+            pool_ref.free(ch_ref.userd_vram, 4096);
+        }
+        if ch_ref.inst_vram != 0 {
+            pool_ref.free(ch_ref.inst_vram, 4096);
+        }
+    }
+    ch_ref.userd_vram = 0;
+    ch_ref.inst_vram = 0;
+    ch_ref.active = 0;
+    if free_ok { 0 } else { -5 }
+}
+
+/// Submits `num_entries` pushbuffer spans to a persistent scheduled channel, appends an
+/// engine-independent `NVCA6F` host fence release (`WFI + SYS_MEMBAR + 64-bit SEM_RELEASE`),
+/// updates `USERD.GPPut`, rings the BAR1 doorbell, and optionally waits for completion.
+///
+/// Zero GSP-RM RPCs on the submit path.
+///
+/// # Safety
+/// All non-null pointers must be valid.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn volt_nv_linux_channel_submit(
+    ops: *const VoltLinuxHalOps,
+    doorbell_ring: Option<unsafe extern "C" fn(ctx: *mut c_void, token: u32)>,
+    doorbell_ctx: *mut c_void,
+    ch_buf_cpu: *mut u8,
+    ch_buf_bytes: usize,
+    ch: *mut VoltChannelState,
+    entries: *const volt_nv_hw::uapi::PushbufEntry,
+    num_entries: u32,
+    sync: u8,
+    timeout_ms: u32,
+    out_fence: *mut u64,
+    out_completed: *mut u64,
+    out_elapsed_us: *mut u32,
+) -> i32 {
+    use volt_nv_gsp::ce::*;
+    use volt_nv_gsp::vram::*;
+    use volt_nv_hw::uapi::{PUSHBUF_FLAG_SYNC_WAIT, SUBMIT_MAX_ENTRIES};
+
+    if ops.is_null()
+        || doorbell_ring.is_none()
+        || ch_buf_cpu.is_null()
+        || ch.is_null()
+        || entries.is_null()
+        || ch_buf_bytes < 64 * 1024
+        || num_entries == 0
+        || (num_entries as usize) > SUBMIT_MAX_ENTRIES
+    {
+        return -22;
+    }
+    let ch_ref = unsafe { &mut *ch };
+    if ch_ref.active == 0 || ch_ref.gpfifo_entries == 0 {
+        return -19;
+    }
+    let user_entries = unsafe { core::slice::from_raw_parts(entries, num_entries as usize) };
+    for e in user_entries {
+        if (e.gpu_va & 3) != 0
+            || e.gpu_va >= 0x0000_0100_0000_0000
+            || e.dwords == 0
+            || e.dwords >= (1 << 21)
+        {
+            return -22;
+        }
+    }
+
+    let hal = LinuxHal::new(unsafe { *ops });
+    let ch_buf = unsafe { core::slice::from_raw_parts_mut(ch_buf_cpu, 64 * 1024) };
+    let sema_ptr = unsafe { ch_buf_cpu.add(0x1000).cast::<u64>() };
+
+    // Exact in-flight ring capacity check (256 GPFIFO entries, 64 fence pushbuffer slots).
+    let need_gp = (num_entries + 1) as u32;
+    core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+    let mut completed = unsafe { core::ptr::read_volatile(sema_ptr) };
+    let in_flight = ch_ref.next_fence.saturating_sub(completed);
+    let mut used_gp = 0u32;
+    if in_flight < 64 {
+        for f in (completed + 1)..=ch_ref.next_fence {
+            used_gp += u32::from(ch_ref.fence_gp_entries[(f as usize) & 63]);
+        }
+    } else {
+        used_gp = ch_ref.gpfifo_entries;
+    }
+    if in_flight >= 63 || used_gp + need_gp >= ch_ref.gpfifo_entries {
+        return -16; // -EBUSY (caller should wait on an earlier fence)
+    }
+
+    let fence = ch_ref.next_fence + 1;
+    let slot = (fence as usize) & 63;
+    let fpb_off = 0x2000 + slot * 64;
+    let fpb_va = ch_ref.fence_pb_va + (slot as u64) * 64;
+
+    let mut fpb_words = [0u32; 16];
+    let Ok(fpb_dwords) = encode_host_fence_release_push(&mut fpb_words, ch_ref.sema_va, fence)
+    else {
+        return -22;
+    };
+    for (i, &w) in fpb_words[..fpb_dwords].iter().enumerate() {
+        ch_buf[fpb_off + i * 4..fpb_off + i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    }
+
+    let ring_mask = ch_ref.gpfifo_entries - 1; // 256 is power of two
+    let mut gp_put = ch_ref.gp_put;
+    for e in user_entries {
+        let gp =
+            encode_gpfifo_entry_flags(e.gpu_va, e.dwords, (e.flags & PUSHBUF_FLAG_SYNC_WAIT) != 0);
+        let off = ((gp_put & ring_mask) as usize) * 8;
+        ch_buf[off..off + 4].copy_from_slice(&gp[0].to_le_bytes());
+        ch_buf[off + 4..off + 8].copy_from_slice(&gp[1].to_le_bytes());
+        gp_put = (gp_put + 1) & ring_mask;
+    }
+    // Append kernel host fence release with SYNC_WAIT so PBDMA drains user entries first.
+    let fgp = encode_gpfifo_entry_flags(fpb_va, fpb_dwords as u32, true);
+    let foff = ((gp_put & ring_mask) as usize) * 8;
+    ch_buf[foff..foff + 4].copy_from_slice(&fgp[0].to_le_bytes());
+    ch_buf[foff + 4..foff + 8].copy_from_slice(&fgp[1].to_le_bytes());
+    gp_put = (gp_put + 1) & ring_mask;
+
+    ch_ref.gp_put = gp_put;
+    ch_ref.next_fence = fence;
+    ch_ref.fence_gp_entries[slot] = need_gp as u8;
+
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+    let mut win = Bar0VramWindow::new(true);
+    if win
+        .wr32(hal.bar0(), ch_ref.userd_vram + USERD_GP_PUT_OFFSET, gp_put)
+        .is_err()
+        || win.fb_flush(hal.bar0(), hal.clock()).is_err()
+    {
+        return -5;
+    }
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+
+    let t0 = hal.clock().now_ns();
+    // SAFETY: `doorbell_ring` checked `is_some()` above.
+    unsafe { (doorbell_ring.unwrap())(doorbell_ctx, ch_ref.work_submit_token) };
+
+    let mut elapsed_us = 0u32;
+    let mut ret = 0i32;
+    if sync != 0 {
+        let wait_ms = if timeout_ms == 0 { 5000 } else { timeout_ms };
+        let deadline = t0.saturating_add(u64::from(wait_ms) * 1_000_000);
+        loop {
+            core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+            completed = unsafe { core::ptr::read_volatile(sema_ptr) };
+            if completed >= fence {
+                break;
+            }
+            if hal.clock().now_ns() >= deadline {
+                ret = -110; // -ETIMEDOUT
+                break;
+            }
+            hal.clock().delay_us(5);
+        }
+        elapsed_us = ((hal.clock().now_ns().saturating_sub(t0)) / 1000) as u32;
+    }
+    if !out_fence.is_null() {
+        unsafe { *out_fence = fence };
+    }
+    if !out_completed.is_null() {
+        unsafe { *out_completed = completed };
+    }
+    if !out_elapsed_us.is_null() {
+        unsafe { *out_elapsed_us = elapsed_us };
+    }
+    ret
+}
+
+/// Polls or waits until a persistent channel's hardware 64-bit fence reaches `target_fence`.
+///
+/// # Safety
+/// All non-null pointers must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn volt_nv_linux_channel_wait(
+    ops: *const VoltLinuxHalOps,
+    ch_buf_cpu: *mut u8,
+    ch_buf_bytes: usize,
+    ch: *const VoltChannelState,
+    target_fence: u64,
+    timeout_ms: u32,
+    out_completed: *mut u64,
+    out_elapsed_us: *mut u32,
+) -> i32 {
+    if ops.is_null() || ch_buf_cpu.is_null() || ch.is_null() || ch_buf_bytes < 0x1008 {
+        return -22;
+    }
+    let ch_ref = unsafe { &*ch };
+    if ch_ref.active == 0 {
+        return -19;
+    }
+    let hal = LinuxHal::new(unsafe { *ops });
+    let sema_ptr = unsafe { ch_buf_cpu.add(0x1000).cast::<u64>() };
+    let t0 = hal.clock().now_ns();
+    let deadline = t0.saturating_add(u64::from(timeout_ms) * 1_000_000);
+
+    let mut completed: u64;
+    let mut ret = 0i32;
+    loop {
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+        completed = unsafe { core::ptr::read_volatile(sema_ptr) };
+        if completed >= target_fence {
+            break;
+        }
+        if timeout_ms == 0 || hal.clock().now_ns() >= deadline {
+            ret = -110; // -ETIMEDOUT
+            break;
+        }
+        hal.clock().delay_us(5);
+    }
+    let elapsed_us = ((hal.clock().now_ns().saturating_sub(t0)) / 1000) as u32;
+    if !out_completed.is_null() {
+        unsafe { *out_completed = completed };
+    }
+    if !out_elapsed_us.is_null() {
+        unsafe { *out_elapsed_us = elapsed_us };
+    }
+    ret
+}
+
 #[cfg(feature = "kbuild")]
 mod kbuild_panic {
     use core::panic::PanicInfo;
