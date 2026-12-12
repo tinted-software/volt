@@ -12,11 +12,13 @@ use volt_hal::{
     Clock, DmaAddr, DmaAllocator, DmaBuffer, MmioRegion, PlatformHal, PowerDomain, PowerState,
 };
 use volt_nv_gsp::{
-    FSP_COT_PACKET_SIZE, FmcBootDmaAddrs, FmcFirmwareSlices, FspCotParams, GSP_FW_WPR_META_REV_1,
-    GSP_FW_WPR_META_REV_2, GspArgumentsCached, GspFirmwareSlices, GspFmcBootParams, GspFwWprMeta,
-    GspMsgQueueInitArgs, NvFwBootloader, Radix3Layout, build_radix3_contiguous,
-    build_radix3_scatter, encode_fsp_cot_packet, program_fmc_boot_regs, reset_gsp_engine,
-    send_fsp_emem_packet, start_fmc_and_wait_br, wait_fsp_secure_boot,
+    FSP_COT_PACKET_SIZE, FmcBootDmaAddrs, FmcFirmwareSlices, FspCotParams,
+    GB20X_FRTS_VIDMEM_OFFSET_R620, GSP_FW_WPR_META_REV_1, GSP_FW_WPR_META_REV_2,
+    GspArgumentsCached, GspFirmwareSlices, GspFmcBootParams, GspFwWprMeta, GspMsgQueueInitArgs,
+    LibosMemoryRegionInitArgument, LibosRegionKind, LibosRegionLoc, MsgqTxHeaderV2, NvFwBootloader,
+    Radix3Layout, build_radix3_contiguous, build_radix3_scatter, encode_fsp_cot_packet,
+    init_shared_queue_page_table, program_fmc_boot_regs, reset_gsp_engine, send_fsp_emem_packet,
+    start_fmc_and_wait_br, wait_fsp_secure_boot,
 };
 use volt_nv_hw::chipset::{Architecture, decode_vram_size_bytes};
 use volt_nv_hw::regs::{gsp, mmu, pmc};
@@ -581,6 +583,17 @@ pub struct VoltFspCotResult {
     pub cmd_nvdm_type: u32,
     pub error_code: u32,
     pub post_gsp_cpuctl: u32,
+    pub post_mbox0: u32,
+    pub post_mbox1: u32,
+    pub fmc_sw_scratch_err: u32,
+    pub post_hwcfg2: u32,
+    pub post_wpr2_lo: u32,
+    pub post_wpr2_hi: u32,
+    pub fsp_scratch2: [u32; 4],
+    pub gsp_mbx0: u32,
+    pub hubmmu_wpr2_lo: u32,
+    pub hubmmu_wpr2_hi: u32,
+    pub post_br_retcode: u32,
 }
 
 /// Sends the Blackwell FSP Chain-of-Trust (CoT v2) NVDM packet over FSP EMEM channel 0.
@@ -625,10 +638,25 @@ pub unsafe extern "C" fn volt_nv_linux_fsp_cot_boot(
     };
     res.fsp_boot_scratch = scratch;
 
+    // Program Blackwell GB20x sysmem flush buffer (`NV_FBHUB0_PRI_BASE + 0x1d58/0x1d5c`)
+    // matching `kmemsysProgramSysmemFlushBuffer_GB10B` before booting GSP-FMC/ACR.
+    // Point at the dedicated scratch page (`meta_dma + 0x58000` = `fmc_params_dma + 0x56000`).
+    let flush_dma = (fmc_params_dma + 0x56000) & !0xFFu64;
+    let _ = hal
+        .bar0()
+        .write32(0x008A_1D5C, ((flush_dma >> 32) as u32) & 0x000F_FFFF);
+    let _ = hal
+        .bar0()
+        .write32(0x008A_1D58, (flush_dma as u32) & 0xFFFF_FF00);
+
     let cot_params = FspCotParams {
         version: 2,
         gsp_fmc_sysmem_offset: fmc_image_dma,
-        frts_vidmem_offset: 0x12_0000,
+        // Layout (R620): ... | FRTS | PMU (0x900000) | VGA workspace (128 KiB) || END
+        // `frts_vidmem_offset` is the offset of the END of FRTS from the end of FB (matching
+        // `kfspPrepareBootCommands_GH100`): align128K(VGA 0x2_0000 + extraReserved(0 on GB20x)
+        // + PMU reserved 0x90_0000) = 0x0092_0000.
+        frts_vidmem_offset: GB20X_FRTS_VIDMEM_OFFSET_R620,
         frts_vidmem_size: 0x10_0000,
         hash384: fmc.hash,
         public_key: fmc.publickey,
@@ -647,20 +675,60 @@ pub unsafe extern "C" fn volt_nv_linux_fsp_cot_boot(
         res.cmd_nvdm_type = resp.command_nvdm_type;
         res.error_code = resp.error_code;
         if resp.error_code == 0 {
-            // Wait up to 500 ms for FSP to lift the PRI fence on NV_PGSP and start GSP-RM.
+            // 1. Wait up to 500 ms for FSP to lift the PRI fence on NV_PGSP.
             for _ in 0..100 {
                 let cpuctl = hal.bar0().read32(gsp::reg(gsp::RISCV_CPUCTL)).unwrap_or(0);
                 if (cpuctl & 0xFFFF_0000) != 0xBADF_0000 {
-                    res.post_gsp_cpuctl = cpuctl;
                     break;
                 }
                 hal.clock().sleep_us(5_000);
             }
+            // 2. Wait up to 2000 ms for GSP-FMC/ACR to release PRIV_LOCKDOWN (HWCFG2 bit 13 == 0)
+            //    or report a fatal error in MAILBOX0 / NV_PBUS_SW_SCRATCH(0x37).
+            for _ in 0..400 {
+                let hwcfg2 = hal.bar0().read32(gsp::reg(gsp::FALCON_HWCFG2)).unwrap_or(0);
+                let mbox0 = hal
+                    .bar0()
+                    .read32(gsp::reg(gsp::FALCON_MAILBOX0))
+                    .unwrap_or(0);
+                let sw37 = hal.bar0().read32(0x0000_14DC).unwrap_or(0);
+                if ((hwcfg2 & (1 << 13)) == 0 && (hwcfg2 & 0xFFFF_0000) != 0xBADF_0000)
+                    || (mbox0 != 0 && mbox0 != (fmc_params_dma as u32))
+                    || sw37 != 0
+                {
+                    break;
+                }
+                hal.clock().sleep_us(5_000);
+            }
+            res.post_gsp_cpuctl = hal.bar0().read32(gsp::reg(gsp::RISCV_CPUCTL)).unwrap_or(0);
         }
     }
     if res.post_gsp_cpuctl == 0 {
         res.post_gsp_cpuctl = hal.bar0().read32(gsp::reg(gsp::RISCV_CPUCTL)).unwrap_or(0);
     }
+    res.post_mbox0 = hal
+        .bar0()
+        .read32(gsp::reg(gsp::FALCON_MAILBOX0))
+        .unwrap_or(0);
+    res.post_mbox1 = hal
+        .bar0()
+        .read32(gsp::reg(gsp::FALCON_MAILBOX1))
+        .unwrap_or(0);
+    // NV_PBUS_SW_SCRATCH(0x37) = 0x1400 + 0x37 * 4 = 0x14DC (GSP-FMC error reporting scratch)
+    res.fmc_sw_scratch_err = hal.bar0().read32(0x0000_14DC).unwrap_or(0);
+    res.post_hwcfg2 = hal.bar0().read32(gsp::reg(gsp::FALCON_HWCFG2)).unwrap_or(0);
+    res.post_wpr2_lo = hal.bar0().read32(0x001F_A824).unwrap_or(0);
+    res.post_wpr2_hi = hal.bar0().read32(0x001F_A828).unwrap_or(0);
+    for i in 0..4 {
+        res.fsp_scratch2[i] = hal.bar0().read32(0x008F_0320 + i * 4).unwrap_or(0);
+    }
+    res.gsp_mbx0 = hal.bar0().read32(0x0011_0804).unwrap_or(0);
+    res.hubmmu_wpr2_lo = hal.bar0().read32(0x0088_A824).unwrap_or(0);
+    res.hubmmu_wpr2_hi = hal.bar0().read32(0x0088_A828).unwrap_or(0);
+    res.post_br_retcode = hal
+        .bar0()
+        .read32(gsp::reg(gsp::RISCV_BR_RETCODE))
+        .unwrap_or(0);
     // SAFETY: `out` checked non-null above.
     unsafe { *out = res };
 
@@ -693,6 +761,746 @@ pub unsafe extern "C" fn volt_nv_linux_build_radix3_sg(
         Ok(_) => 0,
         Err(_) => -22,
     }
+}
+
+/// PCI BAR physical addresses and BDF supplied by `volt_nv_shim.c` for `GMCAPI_CMD_GSP_INIT`.
+#[derive(Debug, Clone, Copy, Default)]
+#[repr(C)]
+pub struct VoltPciInfo {
+    pub bar0_phys: u64,
+    pub bar1_phys: u64,
+    pub bar2_phys: u64,
+    pub domain: u32,
+    pub bus: u8,
+    pub dev: u8,
+    pub func: u8,
+    pub revision: u8,
+    pub vendor_id: u16,
+    pub device_id: u16,
+    pub sub_vendor_id: u16,
+    pub sub_device_id: u16,
+    pub link_cap: u32,
+    pub devctl2: u32,
+    pub flr_supported: u8,
+    pub bar0_64b_supported: u8,
+    pub gpu_behind_bridge: u8,
+    pub is_primary: u8,
+}
+
+/// Summary of the post-FSP CoT GSP-RM `msgq` init handshake plus decoded `GspStaticConfig`.
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+pub struct VoltGspInitSummary {
+    pub init_done: u8,
+    pub seq_cmds_executed: u8,
+    pub static_config_ok: u8,
+    pub _pad: u8,
+    pub msgs_received: u32,
+    pub last_rpc_fn: u32,
+    pub gsp_init_status: u32,
+    pub gsp_init_resp_bytes: u32,
+    pub cmdq_read_ptr: u32,
+    pub cmdq_write_ptr: u32,
+    pub msgq_read_ptr: u32,
+    pub msgq_write_ptr: u32,
+    pub rpc_seq: u32,
+    pub _pad2: u32,
+    pub static_cfg: volt_nv_gsp::msgq::GspStaticConfig,
+}
+
+impl Default for VoltGspInitSummary {
+    fn default() -> Self {
+        Self {
+            init_done: 0,
+            seq_cmds_executed: 0,
+            static_config_ok: 0,
+            _pad: 0,
+            msgs_received: 0,
+            last_rpc_fn: 0,
+            gsp_init_status: 0,
+            gsp_init_resp_bytes: 0,
+            cmdq_read_ptr: 0,
+            cmdq_write_ptr: 0,
+            msgq_read_ptr: 0,
+            msgq_write_ptr: 0,
+            rpc_seq: 0,
+            _pad2: 0,
+            static_cfg: volt_nv_gsp::msgq::GspStaticConfig::ZERO,
+        }
+    }
+}
+
+/// Volatile DMA backing-store adapter for MSGQ v2.0 over the contiguous shared queue buffer.
+struct SharedQueueMem<'a> {
+    shared_q: &'a mut [u8],
+    cmdq_off: usize,
+    cmdq_len: usize,
+    statq_off: usize,
+    statq_len: usize,
+}
+
+impl volt_nv_gsp::msgq::MsgqMem for SharedQueueMem<'_> {
+    fn read_status(&mut self, offset: u32, dst: &mut [u8]) -> bool {
+        let off = offset as usize;
+        if off
+            .checked_add(dst.len())
+            .is_none_or(|e| e > self.statq_len)
+        {
+            return false;
+        }
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+        // SAFETY: Bounds checked against `statq_len` within `shared_q`.
+        unsafe {
+            let src = self.shared_q.as_ptr().add(self.statq_off + off);
+            for (i, slot) in dst.iter_mut().enumerate() {
+                *slot = core::ptr::read_volatile(src.add(i));
+            }
+        }
+        true
+    }
+
+    fn write_status_u32(&mut self, offset: u32, value: u32) -> bool {
+        let off = offset as usize;
+        if (off & 3) != 0 || off.checked_add(4).is_none_or(|e| e > self.statq_len) {
+            return false;
+        }
+        // SAFETY: Aligned 4-byte access bounds checked within `statq_len`.
+        unsafe {
+            let dst = self
+                .shared_q
+                .as_mut_ptr()
+                .add(self.statq_off + off)
+                .cast::<u32>();
+            core::ptr::write_volatile(dst, value);
+        }
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+        true
+    }
+
+    fn write_command(&mut self, offset: u32, src: &[u8]) -> bool {
+        let off = offset as usize;
+        if off.checked_add(src.len()).is_none_or(|e| e > self.cmdq_len) {
+            return false;
+        }
+        // SAFETY: Bounds checked against `cmdq_len` within `shared_q`.
+        unsafe {
+            let dst = self.shared_q.as_mut_ptr().add(self.cmdq_off + off);
+            for (i, &b) in src.iter().enumerate() {
+                core::ptr::write_volatile(dst.add(i), b);
+            }
+        }
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        true
+    }
+}
+
+/// Prepares the shared command/status queue page table (`129 * 4096` bytes), encodes
+/// `GspFwWprMeta`, `GspArgumentsCached`, `LibosMemoryRegionInitArgument["RMARGS"]`, and
+/// `GspFmcBootParams` into `meta_cpu` (4 KiB), and pre-populates `cmdq` with
+/// `GspSetSystemInfo` and `SetRegistry` prior to FSP CoT boot.
+///
+/// # Safety
+/// All pointers must be valid for their respective buffer sizes.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn volt_nv_linux_prep_gsp_init(
+    pci: *const VoltPciInfo,
+    vram_bytes: u64,
+    bl_info: *const VoltBootloaderInfo,
+    radix3_dma: u64,
+    bl_dma: u64,
+    sig_dma: u64,
+    bindata_radix3_dma: u64,
+    bindata_size: u64,
+    meta_cpu: *mut u8,
+    meta_dma: u64,
+    shared_q_cpu: *mut u8,
+    shared_q_dma: u64,
+    shared_q_bytes: usize,
+) -> i32 {
+    if pci.is_null() || bl_info.is_null() || meta_cpu.is_null() || shared_q_cpu.is_null() {
+        return -22; // -EINVAL
+    }
+    const CMD_PAGES: u32 = 64;
+    const STAT_PAGES: u32 = 128;
+    const TOTAL_Q_PAGES: usize = 1 + (CMD_PAGES as usize) + (STAT_PAGES as usize); // 193
+    if shared_q_bytes < TOTAL_Q_PAGES * 4096 {
+        return -22;
+    }
+
+    // SAFETY: Checked non-null and length above.
+    // `meta_cpu` is 88 * 4096 bytes (352 KiB):
+    //   +0x00000: GspFwWprMeta (4 KiB)
+    //   +0x01000: GspArgumentsCached (4 KiB)
+    //   +0x02000: GspFmcBootParams (4 KiB)
+    //   +0x03000: LibosMemoryRegionInitArgument[] (4 KiB)
+    //   +0x04000: LOGINIT (64 KiB)
+    //   +0x14000: LOGINTR (64 KiB)
+    //   +0x24000: LOGRM   (64 KiB)
+    //   +0x34000: LOGMNOC (64 KiB)
+    //   +0x44000: LOGDBG  (64 KiB)
+    //   +0x54000: LOGROOT (4 KiB)
+    //   +0x55000: LOGRMON (4 KiB)
+    //   +0x56000: CrashCat report queue (4 KiB)
+    //   +0x57000: OOMRPT buffer (4 KiB)
+    //   +0x58000: Sysmem flush scratch page (4 KiB)
+    //   +0x59000: LOGKRNL (64 KiB)
+    //   +0x69000: RM state monitor buffer (4 KiB, passed via GspArgumentsCached)
+    //   +0x6a000: NotifyOpSharedSurface (4 KiB, passed via NVKV system info)
+    let pci_val = unsafe { *pci };
+    let bl = unsafe { *bl_info };
+    let meta_page = unsafe { core::slice::from_raw_parts_mut(meta_cpu, 107 * 4096) };
+    let shared_q = unsafe { core::slice::from_raw_parts_mut(shared_q_cpu, shared_q_bytes) };
+
+    meta_page.fill(0);
+
+    // 1. Initialize shared queue flat page table (page 0) + MSGQ v2.0 TX header in `cmdq` (page 1).
+    if init_shared_queue_page_table(shared_q, shared_q_dma, TOTAL_Q_PAGES).is_err() {
+        return -22;
+    }
+    let cmdq_off = 4096usize;
+    let statq_off = cmdq_off + (CMD_PAGES as usize) * 4096;
+    shared_q[cmdq_off..statq_off + (STAT_PAGES as usize) * 4096].fill(0);
+    let tx_hdr = MsgqTxHeaderV2::new(CMD_PAGES * 4096, 4096, 4096);
+    if tx_hdr
+        .encode(&mut ByteWriter::new(
+            &mut shared_q[cmdq_off..cmdq_off + MsgqTxHeaderV2::SIZE],
+        ))
+        .is_err()
+    {
+        return -22;
+    }
+    let _ = pci_val;
+
+    // 3. Encode Hopper/Blackwell `GspFwWprMeta` @ meta+0x0000 (Page 0, matching `kgspInitWprMeta_GH100`).
+    let _ = vram_bytes;
+    let mut wpr_meta = GspFwWprMeta::new_hopper_blackwell(
+        u64::from(bl.gsp_fwimage_size),
+        u64::from(bl.data_size),
+        radix3_dma,
+        bl_dma,
+        u64::from(bl.monitor_code_offset),
+        u64::from(bl.monitor_data_offset),
+        u64::from(bl.manifest_offset),
+        sig_dma,
+        u64::from(bl.gsp_sig_size),
+        vram_bytes,
+    );
+    // CrashCat queue (union over elf_data_offset / elf_code_size / elf_data_size at +0xE0..+0xEC).
+    let cc_dma = meta_dma + 0x56000;
+    wpr_meta.elf_data_offset = cc_dma as u32;
+    wpr_meta.elf_code_size = (cc_dma >> 32) as u32;
+    wpr_meta.elf_data_size = 4096;
+    if wpr_meta
+        .encode(&mut ByteWriter::new(&mut meta_page[0x000..0x100]))
+        .is_err()
+    {
+        return -22;
+    }
+
+    // 4. Encode `GspArgumentsCached` @ meta+0x1000 (Page 1).
+    let mut gsp_args = GspArgumentsCached::new(GspMsgQueueInitArgs::new_standard(
+        shared_q_dma,
+        CMD_PAGES,
+        STAT_PAGES,
+    ));
+    gsp_args.bindata_radix3 = bindata_radix3_dma;
+    gsp_args.bindata_size = bindata_size;
+    // Stock `kgspAllocRmStateMonitorBuffer` always allocates a 4 KiB sysmem
+    // buffer; the init task maps it into the RM partition and fails (rc=1)
+    // if pa/size are zero.
+    gsp_args.rm_state_monitor_pa = meta_dma + 0x69000;
+    gsp_args.rm_state_monitor_size = 4096;
+    if gsp_args
+        .encode(&mut ByteWriter::new(&mut meta_page[0x1000..0x1100]))
+        .is_err()
+    {
+        return -22;
+    }
+
+    // 5. Encode `LibosMemoryRegionInitArgument[]` @ meta+0x3000 (Page 3):
+    //    Matches `kernel_gsp.c` (`_kgspInitLibosLoggingStructures` + `kgspSetupLibosInitArgs_IMPL`).
+    //    `LOGINIT` MUST be first for early init logging to work!
+    let log_regions: [([u8; 8], usize, usize); 8] = [
+        (*b"LOGINIT\0", 0x04000, 64 * 1024),
+        (*b"LOGINTR\0", 0x14000, 64 * 1024),
+        (*b"LOGRM\0\0\0", 0x24000, 64 * 1024),
+        (*b"LOGMNOC\0", 0x34000, 64 * 1024),
+        (*b"LOGDBG\0\0", 0x44000, 64 * 1024),
+        (*b"LOGROOT\0", 0x54000, 4 * 1024),
+        (*b"LOGRMON\0", 0x55000, 4 * 1024),
+        (*b"LOGKRNL\0", 0x59000, 64 * 1024),
+    ];
+    for &(_, off, _) in &log_regions {
+        let pa = meta_dma + off as u64;
+        // Write GPA into word 1 of each log buffer (after put pointer), matching kernel_gsp.c:4661.
+        meta_page[off + 8..off + 16].copy_from_slice(&pa.to_le_bytes());
+    }
+    let mut libos_w = ByteWriter::new(&mut meta_page[0x3000..0x3400]);
+    for (tag, off, size) in log_regions {
+        let pa = meta_dma + off as u64;
+        let region = LibosMemoryRegionInitArgument::new(
+            tag,
+            pa,
+            size as u64,
+            LibosRegionKind::Contiguous,
+            LibosRegionLoc::Sysmem,
+        );
+        if region.encode(&mut libos_w).is_err() {
+            return -22;
+        }
+    }
+    let rmargs_region = LibosMemoryRegionInitArgument::new(
+        *b"RMARGS\0\0",
+        meta_dma + 0x1000,
+        4096,
+        LibosRegionKind::Contiguous,
+        LibosRegionLoc::Sysmem,
+    );
+    let oomrpt_region = LibosMemoryRegionInitArgument::new(
+        *b"OOMRPT\0\0",
+        meta_dma + 0x57000,
+        4096,
+        LibosRegionKind::Contiguous,
+        LibosRegionLoc::Sysmem,
+    );
+    if rmargs_region.encode(&mut libos_w).is_err() || oomrpt_region.encode(&mut libos_w).is_err() {
+        return -22;
+    }
+
+    // 6. Encode `GspFmcBootParams` @ meta+0x2000 (Page 2) pointing to WPR2 meta (+0x0000) & LibOS args (+0x3000).
+    let fmc_params =
+        GspFmcBootParams::new_cold_boot(meta_dma, GspFwWprMeta::SIZE as u32, meta_dma + 0x3000);
+    if fmc_params
+        .encode(&mut ByteWriter::new(&mut meta_page[0x2000..0x2100]))
+        .is_err()
+    {
+        return -22;
+    }
+
+    0
+}
+
+/// Polls `statq`/`msgq` after FSP CoT boot: links the MSGQ v2.0 status queue,
+/// sends `GMCAPI_CMD_GSP_INIT` with stock-exact NVKV-encoded system info over
+/// the command queue using `elem_buf` (64 KiB heap scratch), drains multi-element
+/// status records (handling wrap-around, incomplete records, and sequencer events),
+/// and decodes the returned `GspStaticConfig` directly into `out`.
+///
+/// # Safety
+/// `ops`, `pci`, `shared_q_cpu`, `elem_buf`, and `out` must be valid for their respective sizes.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn volt_nv_linux_poll_gsp_init(
+    ops: *const VoltLinuxHalOps,
+    pci: *const VoltPciInfo,
+    meta_dma: u64,
+    shared_q_cpu: *mut u8,
+    shared_q_bytes: usize,
+    elem_buf: *mut u8,
+    elem_buf_bytes: usize,
+    timeout_ms: u32,
+    out: *mut VoltGspInitSummary,
+) -> i32 {
+    use volt_nv_gsp::msgq::*;
+
+    if ops.is_null()
+        || pci.is_null()
+        || shared_q_cpu.is_null()
+        || elem_buf.is_null()
+        || out.is_null()
+    {
+        return -22;
+    }
+    const CMD_PAGES: usize = 64;
+    const STAT_PAGES: usize = 128;
+    const CMDQ_OFF: usize = 4096;
+    const CMDQ_LEN: usize = CMD_PAGES * 4096;
+    const STATQ_OFF: usize = CMDQ_OFF + CMDQ_LEN;
+    const STATQ_LEN: usize = STAT_PAGES * 4096;
+    const STATQ_END: usize = STATQ_OFF + STATQ_LEN;
+    if shared_q_bytes < STATQ_END || elem_buf_bytes < ELEMENT_SIZE_MAX as usize {
+        return -22;
+    }
+
+    // SAFETY: Checked non-null and length above; write directly into `*out` to avoid large stack frames.
+    let ops_val = unsafe { *ops };
+    let pci_val = unsafe { *pci };
+    let hal = LinuxHal::new(ops_val);
+    let shared_q = unsafe { core::slice::from_raw_parts_mut(shared_q_cpu, shared_q_bytes) };
+    let staging = unsafe { core::slice::from_raw_parts_mut(elem_buf, ELEMENT_SIZE_MAX as usize) };
+    let out_ref = unsafe { &mut *out };
+    out_ref.init_done = 0;
+    out_ref.seq_cmds_executed = 0;
+    out_ref.static_config_ok = 0;
+    out_ref._pad = 0;
+    out_ref.msgs_received = 0;
+    out_ref.last_rpc_fn = 0;
+    out_ref.gsp_init_status = 0;
+    out_ref.gsp_init_resp_bytes = 0;
+    out_ref.cmdq_read_ptr = 0;
+    out_ref.cmdq_write_ptr = 0;
+    out_ref.msgq_read_ptr = 0;
+    out_ref.msgq_write_ptr = 0;
+    out_ref.rpc_seq = 0;
+    out_ref._pad2 = 0;
+    out_ref.static_cfg.clear();
+
+    let deadline = hal
+        .clock()
+        .now_ns()
+        .saturating_add(u64::from(timeout_ms).saturating_mul(1_000_000));
+
+    let mut mq = MsgqV2::new();
+    let tx_hdr = MsgqTxHeaderV2::new(CMDQ_LEN as u32, ELEMENT_SIZE_MIN, ELEMENT_SIZE_MIN);
+    if mq.tx_attach(tx_hdr, gsp_queue_head(0), gsp_queue_tail(0), 0, 0) != 0 {
+        return -22;
+    }
+    let mut regs = MmioMsgqRegs(hal.bar0());
+    regs.write(gsp_queue_head(0), 0);
+
+    // 1. Poll until GSP-RM initializes the MSGQ v2.0 status queue header and `rx_link` succeeds.
+    loop {
+        let mut hdr_bytes = [0u8; MsgqTxHeaderV2::SIZE];
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+        // SAFETY: `STATQ_OFF + 32 <= shared_q_bytes`.
+        unsafe {
+            let src = shared_q.as_ptr().add(STATQ_OFF);
+            for (i, b) in hdr_bytes.iter_mut().enumerate() {
+                *b = core::ptr::read_volatile(src.add(i));
+            }
+        }
+        if let Ok(their) = MsgqTxHeaderV2::decode(&mut volt_core::ByteView::new(&hdr_bytes)) {
+            if mq.rx_link(
+                &mut regs,
+                &their,
+                STATQ_LEN as u32,
+                ELEMENT_SIZE_MIN,
+                gsp_msgq_head(0),
+                gsp_msgq_tail(0),
+            ) == 0
+            {
+                break;
+            }
+        }
+        if hal.clock().now_ns() >= deadline {
+            out_ref.last_rpc_fn =
+                u32::from_le_bytes([hdr_bytes[0], hdr_bytes[1], hdr_bytes[2], hdr_bytes[3]]);
+            out_ref.cmdq_read_ptr = regs.read(gsp_queue_tail(0));
+            out_ref.cmdq_write_ptr = regs.read(gsp_queue_head(0));
+            out_ref.msgq_read_ptr = regs.read(gsp_msgq_tail(0));
+            out_ref.msgq_write_ptr = regs.read(gsp_msgq_head(0));
+            return -110;
+        }
+        hal.clock().sleep_us(2_000);
+    }
+
+    // 2. Stage and send GMCAPI_CMD_GSP_INIT in-place inside `staging` (zero stack buffers).
+    let kv = SystemInfoKv {
+        pci_device_id: (u32::from(pci_val.device_id) << 16) | u32::from(pci_val.vendor_id),
+        pci_sub_device_id: (u32::from(pci_val.sub_device_id) << 16)
+            | u32::from(pci_val.sub_vendor_id),
+        pci_revision_id: u32::from(pci_val.revision),
+        gpu_phys_addr: pci_val.bar0_phys,
+        gpu_phys_fb_addr: pci_val.bar1_phys,
+        gpu_phys_inst_addr: pci_val.bar2_phys,
+        gpu_phys_io_addr: 0,
+        nv_domain_bus_device_func: (u64::from(pci_val.domain) << 32)
+            | (u64::from(pci_val.bus) << 8)
+            | u64::from(pci_val.dev),
+        host_arch: 1,                    // NVGMC_SI_HOST_ARCH_X86_64
+        host_os_type: 1,                 // NVGMC_SI_HOST_OS_TYPE_UNIX
+        pci_config_mirror_base: 0x92000, // GB20x: kbifGetPciConfigSpacePriMirror_GH100
+        pci_config_mirror_size: 0x1000,
+        link_cap: pci_val.link_cap,
+        devctl2: pci_val.devctl2,
+        pcie_atomics_op_mask: 0,
+        console_mem_size: 0,
+        max_user_va: 0x0000_7FFF_FFFF_F000, // TASK_SIZE_MAX (page-aligned)
+        notify_op_shared_surf_phys_addr: meta_dma + 0x6A000,
+        flr_supported: pci_val.flr_supported != 0,
+        bar0_64b_supported: pci_val.bar0_64b_supported != 0,
+        gpu_behind_bridge: pci_val.gpu_behind_bridge != 0,
+        is_primary: pci_val.is_primary != 0,
+    };
+
+    const PAYLOAD_OFF: usize = ELEM_HDR_BYTES;
+    const GMC_DATA_OFF: usize = PAYLOAD_OFF + GMCAPI_HDR_BYTES;
+    let kv_len = match encode_system_info_kv(&mut staging[GMC_DATA_OFF..], &kv) {
+        Ok(n) => n,
+        Err(_) => return -22,
+    };
+    let req_seq = 1u64;
+    let payload_len = match write_gmcapi_header_in_place(
+        &mut staging[PAYLOAD_OFF..],
+        GMCAPI_CMD_GSP_INIT,
+        req_seq,
+        kv_len as u32,
+        GSP_INIT_MAX_RESPONSE,
+    ) {
+        Ok(n) => n,
+        Err(_) => return -22,
+    };
+
+    let mut mem = SharedQueueMem {
+        shared_q,
+        cmdq_off: CMDQ_OFF,
+        cmdq_len: CMDQ_LEN,
+        statq_off: STATQ_OFF,
+        statq_len: STATQ_LEN,
+    };
+    let send_res = send_command(
+        &mut mq,
+        &mut regs,
+        &mut mem,
+        staging,
+        NVDM_TYPE_GMCAPI,
+        payload_len,
+        || {
+            if hal.clock().now_ns() >= deadline {
+                false
+            } else {
+                hal.clock().sleep_us(100);
+                true
+            }
+        },
+    );
+    if send_res.is_err() {
+        return -5;
+    }
+
+    // 3. Drain multi-element statq records until GSP_INIT response arrives.
+    let result = loop {
+        match receive_status_whole(&mut mq, &mut regs, &mut mem, staging) {
+            Ok(ReceivedStatus::Record(nvdm_type)) => {
+                out_ref.msgs_received = out_ref.msgs_received.saturating_add(1);
+                let Ok(payload) = staged_payload(staging) else {
+                    continue;
+                };
+                if nvdm_type == NVDM_TYPE_GMCAPI {
+                    if let Ok(hdr) = GmcapiHeader::decode(payload) {
+                        out_ref.last_rpc_fn = hdr.command;
+                        if hdr.is_response()
+                            && hdr.command_id() == GMCAPI_CMD_GSP_INIT
+                            && hdr.sequence == req_seq
+                        {
+                            out_ref.gsp_init_status = hdr.union_word;
+                            out_ref.gsp_init_resp_bytes = hdr.size;
+                            if hdr.union_word == 0 {
+                                let kv_resp =
+                                    &payload[GMCAPI_HDR_BYTES..GMCAPI_HDR_BYTES + hdr.data_len];
+                                if decode_static_config(kv_resp, &mut out_ref.static_cfg).is_ok() {
+                                    out_ref.static_config_ok = 1;
+                                }
+                                break 0;
+                            } else {
+                                out_ref.last_rpc_fn = hdr.union_word;
+                                break -5;
+                            }
+                        }
+                    }
+                } else if nvdm_type == NVDM_TYPE_RM_RPC
+                    && payload.len() >= volt_nv_gsp::rpc::GspRpcHeader::SIZE
+                {
+                    if let Ok(rpc) =
+                        volt_nv_gsp::rpc::GspRpcHeader::decode(&mut volt_core::ByteView::new(
+                            &payload[..volt_nv_gsp::rpc::GspRpcHeader::SIZE],
+                        ))
+                    {
+                        out_ref.last_rpc_fn = rpc.rpc_function;
+                        match rpc.rpc_function {
+                            0x1002 => {
+                                let seq_payload = &payload[volt_nv_gsp::rpc::GspRpcHeader::SIZE..];
+                                if let Ok(h) = volt_nv_gsp::sequencer::execute_cpu_sequencer(
+                                    seq_payload,
+                                    hal.bar0(),
+                                    hal.clock(),
+                                ) {
+                                    out_ref.seq_cmds_executed = out_ref
+                                        .seq_cmds_executed
+                                        .saturating_add(h.cmd_index.min(0xFF) as u8);
+                                }
+                            }
+                            0x1001 => {
+                                out_ref.gsp_init_status = rpc.rpc_result;
+                                break if rpc.rpc_result == 0 { 0 } else { -5 };
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            Ok(ReceivedStatus::Empty | ReceivedStatus::Incomplete) => {
+                if hal.clock().now_ns() >= deadline {
+                    break -110;
+                }
+                hal.clock().sleep_us(100);
+            }
+            Err(_) => {
+                break -5;
+            }
+        }
+    };
+
+    if result == 0 {
+        out_ref.init_done = 1;
+    }
+    out_ref.cmdq_read_ptr = regs.read(gsp_queue_tail(0));
+    out_ref.cmdq_write_ptr = mq.tx_write_ptr();
+    out_ref.msgq_read_ptr = mq.rx_read_ptr();
+    out_ref.msgq_write_ptr = regs.read(gsp_msgq_head(0));
+    out_ref.rpc_seq = (req_seq as u32).wrapping_add(1);
+    result
+}
+
+/// Sends `GMCAPI_CMD_GSP_SUSPEND` (fire-and-forget, flags=0) and waits for GSP-RM
+/// to enter suspend (`FALCON_MAILBOX0 & 0x8000_0000`) while draining status events.
+///
+/// # Safety
+/// `ops`, `shared_q_cpu`, `elem_buf`, and `state` must be valid for their respective sizes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn volt_nv_linux_gsp_suspend(
+    ops: *const VoltLinuxHalOps,
+    shared_q_cpu: *mut u8,
+    shared_q_bytes: usize,
+    elem_buf: *mut u8,
+    elem_buf_bytes: usize,
+    state: *mut VoltGspInitSummary,
+    timeout_ms: u32,
+) -> i32 {
+    use volt_nv_gsp::msgq::*;
+
+    if ops.is_null() || shared_q_cpu.is_null() || elem_buf.is_null() || state.is_null() {
+        return -22;
+    }
+    const CMD_PAGES: usize = 64;
+    const STAT_PAGES: usize = 128;
+    const CMDQ_OFF: usize = 4096;
+    const CMDQ_LEN: usize = CMD_PAGES * 4096;
+    const STATQ_OFF: usize = CMDQ_OFF + CMDQ_LEN;
+    const STATQ_LEN: usize = STAT_PAGES * 4096;
+    if shared_q_bytes < STATQ_OFF + STATQ_LEN || elem_buf_bytes < ELEMENT_SIZE_MAX as usize {
+        return -22;
+    }
+
+    // SAFETY: Checked non-null and length above.
+    let ops_val = unsafe { *ops };
+    let hal = LinuxHal::new(ops_val);
+    let shared_q = unsafe { core::slice::from_raw_parts_mut(shared_q_cpu, shared_q_bytes) };
+    let staging = unsafe { core::slice::from_raw_parts_mut(elem_buf, ELEMENT_SIZE_MAX as usize) };
+    let st = unsafe { &mut *state };
+
+    let mut mq = MsgqV2::new();
+    let tx_hdr = MsgqTxHeaderV2::new(CMDQ_LEN as u32, ELEMENT_SIZE_MIN, ELEMENT_SIZE_MIN);
+    let mut regs = MmioMsgqRegs(hal.bar0());
+    let live_tx_tail = regs.read(gsp_queue_tail(0));
+    if mq.tx_attach(
+        tx_hdr,
+        gsp_queue_head(0),
+        gsp_queue_tail(0),
+        st.cmdq_write_ptr,
+        live_tx_tail,
+    ) != 0
+    {
+        return -22;
+    }
+
+    let mut hdr_bytes = [0u8; MsgqTxHeaderV2::SIZE];
+    unsafe {
+        let src = shared_q.as_ptr().add(STATQ_OFF);
+        for (i, b) in hdr_bytes.iter_mut().enumerate() {
+            *b = core::ptr::read_volatile(src.add(i));
+        }
+    }
+    let Ok(their) = MsgqTxHeaderV2::decode(&mut volt_core::ByteView::new(&hdr_bytes)) else {
+        return -5;
+    };
+    if mq.rx_attach(
+        &their,
+        STATQ_LEN as u32,
+        ELEMENT_SIZE_MIN,
+        gsp_msgq_head(0),
+        gsp_msgq_tail(0),
+        st.msgq_read_ptr,
+    ) != 0
+    {
+        return -5;
+    }
+
+    // Stage 8 zero bytes of `GmcApiGspSuspendParams.flags` after GMCAPI_HEADER.
+    const PAYLOAD_OFF: usize = ELEM_HDR_BYTES;
+    const GMC_DATA_OFF: usize = PAYLOAD_OFF + GMCAPI_HDR_BYTES;
+    for b in &mut staging[GMC_DATA_OFF..GMC_DATA_OFF + 8] {
+        *b = 0;
+    }
+    let seq = u64::from(st.rpc_seq);
+    st.rpc_seq = st.rpc_seq.wrapping_add(1);
+    let Ok(payload_len) = write_gmcapi_header_in_place(
+        &mut staging[PAYLOAD_OFF..],
+        GMCAPI_CMD_GSP_SUSPEND,
+        seq,
+        8,
+        0,
+    ) else {
+        return -22;
+    };
+
+    let deadline = hal
+        .clock()
+        .now_ns()
+        .saturating_add(u64::from(timeout_ms).saturating_mul(1_000_000));
+    let mut mem = SharedQueueMem {
+        shared_q,
+        cmdq_off: CMDQ_OFF,
+        cmdq_len: CMDQ_LEN,
+        statq_off: STATQ_OFF,
+        statq_len: STATQ_LEN,
+    };
+    if send_command(
+        &mut mq,
+        &mut regs,
+        &mut mem,
+        staging,
+        NVDM_TYPE_GMCAPI,
+        payload_len,
+        || {
+            if hal.clock().now_ns() >= deadline {
+                false
+            } else {
+                hal.clock().sleep_us(100);
+                true
+            }
+        },
+    )
+    .is_err()
+    {
+        return -5;
+    }
+
+    // Wait for `FALCON_MAILBOX0 & 0x8000_0000` (GSP_SUSPEND complete) with empty status queue.
+    let res = loop {
+        let mbox0 = hal
+            .bar0()
+            .read32(gsp::reg(gsp::FALCON_MAILBOX0))
+            .unwrap_or(0);
+        let suspended = (mbox0 & 0x8000_0000) != 0 && mbox0 != 0xFFFF_FFFF;
+        let drained_empty = match receive_status_whole(&mut mq, &mut regs, &mut mem, staging) {
+            Ok(ReceivedStatus::Empty) => true,
+            Ok(ReceivedStatus::Record(_) | ReceivedStatus::Incomplete) => false,
+            Err(_) => break -5,
+        };
+        if suspended && drained_empty {
+            break 0;
+        }
+        if hal.clock().now_ns() >= deadline {
+            break -110;
+        }
+        hal.clock().sleep_us(500);
+    };
+
+    st.cmdq_write_ptr = mq.tx_write_ptr();
+    st.msgq_read_ptr = mq.rx_read_ptr();
+    res
 }
 
 /// Result of programming the Hopper/Blackwell FMC BootROM registers and (optionally)
@@ -770,16 +1578,7 @@ pub unsafe extern "C" fn volt_nv_linux_boot_fmc(
         return -22;
     }
 
-    let gsp_args = GspArgumentsCached {
-        message_queue_init_arguments: GspMsgQueueInitArgs {
-            shared_mem_phys_addr: cmdq_dma,
-            page_table_entry_count: 64,
-            cmd_queue_offset: 0,
-            stat_queue_offset: 0x4_0000,
-        },
-        b_dmem_stack: 0,
-        _pad: [0; 3],
-    };
+    let gsp_args = GspArgumentsCached::new(GspMsgQueueInitArgs::new_standard(cmdq_dma, 64, 128));
     // SAFETY: Caller provides at least `GspArgumentsCached::SIZE` (24) bytes.
     let args_slice =
         unsafe { core::slice::from_raw_parts_mut(boot_args_cpu, GspArgumentsCached::SIZE) };

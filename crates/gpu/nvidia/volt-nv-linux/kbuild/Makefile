@@ -45,34 +45,34 @@ $(RUST_OUT)/libcompiler_builtins.rlib: $(PWD)/compiler_builtins.rs | $(RUST_OUT)
 	$(RUSTC) $(RUSTFLAGS_KERNEL) --crate-name compiler_builtins --crate-type rlib \
 		-o $@ $<
 
-$(RUST_OUT)/libvolt_core.rlib: $(WORKSPACE_ROOT)/crates/core/volt-core/src/lib.rs $(RUST_OUT)/libcore.rlib $(RUST_OUT)/libcompiler_builtins.rlib
+$(RUST_OUT)/libvolt_core.rlib: $(WORKSPACE_ROOT)/crates/core/volt-core/src/lib.rs $(wildcard $(WORKSPACE_ROOT)/crates/core/volt-core/src/*.rs) $(RUST_OUT)/libcore.rlib $(RUST_OUT)/libcompiler_builtins.rlib
 	$(RUSTC) $(RUSTFLAGS_COMMON) --crate-name volt_core --crate-type rlib \
 		--extern core=$(RUST_OUT)/libcore.rlib -o $@ $<
 
-$(RUST_OUT)/libvolt_hal.rlib: $(WORKSPACE_ROOT)/crates/core/volt-hal/src/lib.rs $(RUST_OUT)/libvolt_core.rlib
+$(RUST_OUT)/libvolt_hal.rlib: $(WORKSPACE_ROOT)/crates/core/volt-hal/src/lib.rs $(wildcard $(WORKSPACE_ROOT)/crates/core/volt-hal/src/*.rs) $(RUST_OUT)/libvolt_core.rlib
 	$(RUSTC) $(RUSTFLAGS_COMMON) --crate-name volt_hal --crate-type rlib \
 		--extern core=$(RUST_OUT)/libcore.rlib \
 		--extern volt_core=$(RUST_OUT)/libvolt_core.rlib -o $@ $<
 
-$(RUST_OUT)/libvolt_gpu.rlib: $(WORKSPACE_ROOT)/crates/gpu/volt-gpu/src/lib.rs $(RUST_OUT)/libvolt_hal.rlib
+$(RUST_OUT)/libvolt_gpu.rlib: $(WORKSPACE_ROOT)/crates/gpu/volt-gpu/src/lib.rs $(wildcard $(WORKSPACE_ROOT)/crates/gpu/volt-gpu/src/*.rs) $(RUST_OUT)/libvolt_hal.rlib
 	$(RUSTC) $(RUSTFLAGS_COMMON) --crate-name volt_gpu --crate-type rlib \
 		--extern core=$(RUST_OUT)/libcore.rlib \
 		--extern volt_core=$(RUST_OUT)/libvolt_core.rlib \
 		--extern volt_hal=$(RUST_OUT)/libvolt_hal.rlib -o $@ $<
 
-$(RUST_OUT)/libvolt_nv_hw.rlib: $(WORKSPACE_ROOT)/crates/gpu/nvidia/volt-nv-hw/src/lib.rs $(RUST_OUT)/libvolt_core.rlib
+$(RUST_OUT)/libvolt_nv_hw.rlib: $(WORKSPACE_ROOT)/crates/gpu/nvidia/volt-nv-hw/src/lib.rs $(wildcard $(WORKSPACE_ROOT)/crates/gpu/nvidia/volt-nv-hw/src/*.rs) $(RUST_OUT)/libvolt_core.rlib
 	$(RUSTC) $(RUSTFLAGS_COMMON) --crate-name volt_nv_hw --crate-type rlib \
 		--extern core=$(RUST_OUT)/libcore.rlib \
 		--extern volt_core=$(RUST_OUT)/libvolt_core.rlib -o $@ $<
 
-$(RUST_OUT)/libvolt_nv_gsp.rlib: $(WORKSPACE_ROOT)/crates/gpu/nvidia/volt-nv-gsp/src/lib.rs $(RUST_OUT)/libvolt_hal.rlib $(RUST_OUT)/libvolt_nv_hw.rlib
+$(RUST_OUT)/libvolt_nv_gsp.rlib: $(WORKSPACE_ROOT)/crates/gpu/nvidia/volt-nv-gsp/src/lib.rs $(wildcard $(WORKSPACE_ROOT)/crates/gpu/nvidia/volt-nv-gsp/src/*.rs) $(RUST_OUT)/libvolt_hal.rlib $(RUST_OUT)/libvolt_nv_hw.rlib
 	$(RUSTC) $(RUSTFLAGS_COMMON) --crate-name volt_nv_gsp --crate-type rlib \
 		--extern core=$(RUST_OUT)/libcore.rlib \
 		--extern volt_core=$(RUST_OUT)/libvolt_core.rlib \
 		--extern volt_hal=$(RUST_OUT)/libvolt_hal.rlib \
 		--extern volt_nv_hw=$(RUST_OUT)/libvolt_nv_hw.rlib -o $@ $<
 
-$(RUST_OUT)/libvolt_nv_kmd.rlib: $(WORKSPACE_ROOT)/crates/gpu/nvidia/volt-nv-kmd/src/lib.rs $(RUST_OUT)/libvolt_gpu.rlib $(RUST_OUT)/libvolt_nv_gsp.rlib
+$(RUST_OUT)/libvolt_nv_kmd.rlib: $(WORKSPACE_ROOT)/crates/gpu/nvidia/volt-nv-kmd/src/lib.rs $(wildcard $(WORKSPACE_ROOT)/crates/gpu/nvidia/volt-nv-kmd/src/*.rs) $(RUST_OUT)/libvolt_gpu.rlib $(RUST_OUT)/libvolt_nv_gsp.rlib
 	$(RUSTC) $(RUSTFLAGS_COMMON) --crate-name volt_nv_kmd --crate-type rlib \
 		--extern core=$(RUST_OUT)/libcore.rlib \
 		--extern volt_core=$(RUST_OUT)/libvolt_core.rlib \
@@ -81,7 +81,7 @@ $(RUST_OUT)/libvolt_nv_kmd.rlib: $(WORKSPACE_ROOT)/crates/gpu/nvidia/volt-nv-kmd
 		--extern volt_nv_hw=$(RUST_OUT)/libvolt_nv_hw.rlib \
 		--extern volt_nv_gsp=$(RUST_OUT)/libvolt_nv_gsp.rlib -o $@ $<
 
-$(PWD)/volt_nv_rust.o_shipped: $(WORKSPACE_ROOT)/crates/gpu/nvidia/volt-nv-linux/src/lib.rs $(RUST_OUT)/libvolt_nv_kmd.rlib
+$(PWD)/volt_nv_rust.o_shipped: $(WORKSPACE_ROOT)/crates/gpu/nvidia/volt-nv-linux/src/lib.rs $(wildcard $(WORKSPACE_ROOT)/crates/gpu/nvidia/volt-nv-linux/src/*.rs) $(RUST_OUT)/libvolt_nv_kmd.rlib
 	$(RUSTC) $(RUSTFLAGS_COMMON) --crate-name volt_nv_linux --crate-type staticlib \
 		--cfg 'feature="kbuild"' \
 		--extern core=$(RUST_OUT)/libcore.rlib \
@@ -92,7 +92,7 @@ $(PWD)/volt_nv_rust.o_shipped: $(WORKSPACE_ROOT)/crates/gpu/nvidia/volt-nv-linux
 		--extern volt_nv_gsp=$(RUST_OUT)/libvolt_nv_gsp.rlib \
 		--extern volt_nv_kmd=$(RUST_OUT)/libvolt_nv_kmd.rlib \
 		-o $(RUST_OUT)/libvolt_nv_linux.a $<
-	ld -r --gc-sections -u volt_nv_linux_probe -u volt_nv_linux_parse_fw_layout -u volt_nv_linux_build_radix3_sg -u volt_nv_linux_boot_fmc -u volt_nv_linux_fsp_cot_boot $(RUST_OUT)/libvolt_nv_linux.a -o $@
+	ld -r --gc-sections -u volt_nv_linux_probe -u volt_nv_linux_parse_fw_layout -u volt_nv_linux_build_radix3_sg -u volt_nv_linux_boot_fmc -u volt_nv_linux_fsp_cot_boot -u volt_nv_linux_prep_gsp_init -u volt_nv_linux_poll_gsp_init -u volt_nv_linux_gsp_suspend $(RUST_OUT)/libvolt_nv_linux.a -o $@
 
 rust: $(PWD)/volt_nv_rust.o_shipped
 

@@ -19,11 +19,37 @@
 #include <linux/vmalloc.h>
 
 #define VOLT_PCI_VENDOR_NVIDIA 0x10DE
-#define VOLT_CMDQ_TOTAL_BYTES (512 * 1024)
+/* 1 page-table page + 64 cmdq pages + 128 statq pages = 193 * 4096 bytes */
+#define VOLT_CMDQ_TOTAL_BYTES (193 * 4096)
+/* 4 control pages + 82 log pages (328 KiB) + CrashCat + OOMRPT + flush + LOGKRNL (16 pages) + RM state monitor + notify surface = 107 * 4096 bytes */
+#define VOLT_META_TOTAL_BYTES (107 * 4096)
+/* MSGQ v2.0 max multi-element staging buffer (queueElementSizeMax = 64 KiB) */
+#define VOLT_ELEM_BUF_BYTES (64 * 1024)
+#define VOLT_FB_REGION_MAX 16
 
 static bool boot_gsp;
 module_param(boot_gsp, bool, 0444);
 MODULE_PARM_DESC(boot_gsp, "Program Hopper/Blackwell FMC BootROM regs and start GSP RISC-V core (default: false)");
+
+static char *gsp_fw_path = "nvidia/gb207/gsp/gsp-570.144.bin";
+module_param(gsp_fw_path, charp, 0444);
+MODULE_PARM_DESC(gsp_fw_path, "Firmware path for GSP-RM ELF (e.g. nvidia/620.70.10/gsp_ga10x.bin)");
+
+static char *bl_fw_path = "nvidia/gb207/gsp/bootloader-570.144.bin";
+module_param(bl_fw_path, charp, 0444);
+MODULE_PARM_DESC(bl_fw_path, "Firmware path for GSP bootloader binary");
+
+static char *fmc_fw_path = "nvidia/gb207/gsp/fmc-570.144.bin";
+module_param(fmc_fw_path, charp, 0444);
+MODULE_PARM_DESC(fmc_fw_path, "Firmware path for GSP FMC ELF32 binary");
+
+static char *ucodes_fw_path = "";
+module_param(ucodes_fw_path, charp, 0444);
+MODULE_PARM_DESC(ucodes_fw_path, "Optional firmware path for R620 external bindata (e.g. nvidia/620.70.10/ucodes_ga10x.bin)");
+
+static uint diag_mode;
+module_param(diag_mode, uint, 0444);
+MODULE_PARM_DESC(diag_mode, "Diagnostic fault-injection mode (0=normal, 1=bad fmc magic, 2=bad wpr magic, 3=zero sig)");
 
 struct volt_linux_hal_ops {
 	void *ctx;
@@ -79,6 +105,93 @@ struct volt_fsp_cot_result {
 	u32 cmd_nvdm_type;
 	u32 error_code;
 	u32 post_gsp_cpuctl;
+	u32 post_mbox0;
+	u32 post_mbox1;
+	u32 fmc_sw_scratch_err;
+	u32 post_hwcfg2;
+	u32 post_wpr2_lo;
+	u32 post_wpr2_hi;
+	u32 fsp_scratch2[4];
+	u32 gsp_mbx0;
+	u32 hubmmu_wpr2_lo;
+	u32 hubmmu_wpr2_hi;
+	u32 post_br_retcode;
+};
+
+struct volt_pci_info {
+	u64 bar0_phys;
+	u64 bar1_phys;
+	u64 bar2_phys;
+	u32 domain;
+	u8 bus;
+	u8 dev;
+	u8 func;
+	u8 revision;
+	u16 vendor_id;
+	u16 device_id;
+	u16 sub_vendor_id;
+	u16 sub_device_id;
+	u32 link_cap;
+	u32 devctl2;
+	u8 flr_supported;
+	u8 bar0_64b_supported;
+	u8 gpu_behind_bridge;
+	u8 is_primary;
+};
+
+struct volt_fb_region_info {
+	u64 base;
+	u64 limit;
+	u64 reserved;
+	u32 performance;
+	u32 tag;
+	u32 flags;
+	u32 _pad;
+};
+
+struct volt_gsp_static_config {
+	u8 gpu_name[64];
+	u8 gpu_short_name[64];
+	u64 fb_length;
+	u64 bar1_pde_base;
+	u64 bar2_pde_base;
+	u64 non_wpr_heap_offset;
+	u64 frts_offset;
+	u64 vmmu_segment_size;
+	u64 pdi;
+	u64 branding;
+	u64 misc_features;
+	u64 power_features;
+	u64 ecid[2];
+	u32 internal_client;
+	u32 internal_device;
+	u32 internal_subdevice;
+	u32 sku_board_id;
+	u32 vbios_sub_vendor;
+	u32 vbios_sub_device;
+	u32 vbios_revision;
+	u32 vbios_oem_revision;
+	u32 num_fb_regions;
+	u32 _pad;
+	struct volt_fb_region_info fb_regions[VOLT_FB_REGION_MAX];
+};
+
+struct volt_gsp_init_summary {
+	u8 init_done;
+	u8 seq_cmds_executed;
+	u8 static_config_ok;
+	u8 _pad;
+	u32 msgs_received;
+	u32 last_rpc_fn;
+	u32 gsp_init_status;
+	u32 gsp_init_resp_bytes;
+	u32 cmdq_read_ptr;
+	u32 cmdq_write_ptr;
+	u32 msgq_read_ptr;
+	u32 msgq_write_ptr;
+	u32 rpc_seq;
+	u32 _pad2;
+	struct volt_gsp_static_config static_cfg;
 };
 
 struct volt_fmc_boot_result {
@@ -106,6 +219,35 @@ extern int volt_nv_linux_fsp_cot_boot(const struct volt_linux_hal_ops *ops,
 				      u64 fmc_image_dma,
 				      u64 fmc_params_dma,
 				      struct volt_fsp_cot_result *out);
+extern int volt_nv_linux_prep_gsp_init(const struct volt_pci_info *pci,
+				       u64 vram_bytes,
+				       const struct volt_bootloader_info *bl_info,
+				       u64 radix3_dma,
+				       u64 bl_dma,
+				       u64 sig_dma,
+				       u64 bindata_radix3_dma,
+				       u64 bindata_size,
+				       u8 *meta_cpu,
+				       u64 meta_dma,
+				       u8 *shared_q_cpu,
+				       u64 shared_q_dma,
+				       size_t shared_q_bytes);
+extern int volt_nv_linux_poll_gsp_init(const struct volt_linux_hal_ops *ops,
+				       const struct volt_pci_info *pci,
+				       u64 meta_dma,
+				       u8 *shared_q_cpu,
+				       size_t shared_q_bytes,
+				       u8 *elem_buf,
+				       size_t elem_buf_bytes,
+				       u32 timeout_ms,
+				       struct volt_gsp_init_summary *out);
+extern int volt_nv_linux_gsp_suspend(const struct volt_linux_hal_ops *ops,
+				     u8 *shared_q_cpu,
+				     size_t shared_q_bytes,
+				     u8 *elem_buf,
+				     size_t elem_buf_bytes,
+				     struct volt_gsp_init_summary *state,
+				     u32 timeout_ms);
 extern int volt_nv_linux_build_radix3_sg(u8 *table_cpu,
 					 size_t table_bytes,
 					 u64 table_dma,
@@ -165,6 +307,21 @@ struct volt_nv_priv {
 
 	u8 *meta_cpu;
 	dma_addr_t meta_dma;
+
+	/* Optional external bindata (ucodes_ga10x.bin) Radix-3 backing store */
+	struct page **bd_pages;
+	dma_addr_t *bd_page_dmas;
+	size_t bd_num_pages;
+	u8 *bd_radix3_cpu;
+	dma_addr_t bd_radix3_dma;
+	size_t bd_radix3_bytes;
+	u64 bd_size;
+
+	/* 64 KiB heap staging buffer for multi-element MSGQ v2.0 records */
+	u8 *elem_buf;
+	struct volt_linux_hal_ops hal_ops;
+	struct volt_gsp_init_summary init_sum;
+	bool gsp_running;
 };
 
 static void volt_free_gsp_dma(struct volt_nv_priv *priv)
@@ -172,8 +329,29 @@ static void volt_free_gsp_dma(struct volt_nv_priv *priv)
 	struct device *dev = &priv->pdev->dev;
 	size_t i;
 
+	if (priv->elem_buf) {
+		vfree(priv->elem_buf);
+		priv->elem_buf = NULL;
+	}
+	if (priv->bd_radix3_cpu) {
+		dma_free_coherent(dev, priv->bd_radix3_bytes, priv->bd_radix3_cpu, priv->bd_radix3_dma);
+		priv->bd_radix3_cpu = NULL;
+	}
+	if (priv->bd_pages) {
+		for (i = 0; i < priv->bd_num_pages; i++) {
+			if (priv->bd_page_dmas && priv->bd_page_dmas[i])
+				dma_unmap_page(dev, priv->bd_page_dmas[i], PAGE_SIZE, DMA_TO_DEVICE);
+			if (priv->bd_pages[i])
+				__free_page(priv->bd_pages[i]);
+		}
+		vfree(priv->bd_pages);
+		vfree(priv->bd_page_dmas);
+		priv->bd_pages = NULL;
+		priv->bd_page_dmas = NULL;
+		priv->bd_num_pages = 0;
+	}
 	if (priv->meta_cpu) {
-		dma_free_coherent(dev, 4096, priv->meta_cpu, priv->meta_dma);
+		dma_free_coherent(dev, VOLT_META_TOTAL_BYTES, priv->meta_cpu, priv->meta_dma);
 		priv->meta_cpu = NULL;
 	}
 	if (priv->cmdq_cpu) {
@@ -289,26 +467,29 @@ static int volt_stage_and_boot_gb20x(struct volt_nv_priv *priv,
 	const struct firmware *gsp_fw = NULL;
 	const struct firmware *bl_fw = NULL;
 	const struct firmware *fmc_fw = NULL;
+	const struct firmware *ucodes_fw = NULL;
 	struct volt_bootloader_info bl_info;
-	struct volt_fmc_boot_result bres;
 	struct volt_fsp_cot_result cot_res;
+	struct volt_pci_info pci_info;
+	u16 devctl2_tmp = 0;
+	u32 devcap_tmp = 0;
 	u64 *page_dmas_u64 = NULL;
 	size_t num_pages, l2_pages, l1_pages, total_r3_pages, i;
 	int ret;
 
-	ret = request_firmware(&gsp_fw, "nvidia/gb207/gsp/gsp-570.144.bin", dev);
+	ret = request_firmware(&gsp_fw, gsp_fw_path, dev);
 	if (ret) {
-		dev_warn(dev, "volt_nv: gsp-570.144.bin not found (%d)\n", ret);
+		dev_warn(dev, "volt_nv: %s not found (%d)\n", gsp_fw_path, ret);
 		return ret;
 	}
-	ret = request_firmware(&bl_fw, "nvidia/gb207/gsp/bootloader-570.144.bin", dev);
+	ret = request_firmware(&bl_fw, bl_fw_path, dev);
 	if (ret) {
-		dev_warn(dev, "volt_nv: bootloader-570.144.bin not found (%d)\n", ret);
+		dev_warn(dev, "volt_nv: %s not found (%d)\n", bl_fw_path, ret);
 		goto out_release_fw;
 	}
-	ret = request_firmware(&fmc_fw, "nvidia/gb207/gsp/fmc-570.144.bin", dev);
+	ret = request_firmware(&fmc_fw, fmc_fw_path, dev);
 	if (ret) {
-		dev_warn(dev, "volt_nv: fmc-570.144.bin not found (%d)\n", ret);
+		dev_warn(dev, "volt_nv: %s not found (%d)\n", fmc_fw_path, ret);
 		goto out_release_fw;
 	}
 
@@ -390,8 +571,9 @@ static int volt_stage_and_boot_gb20x(struct volt_nv_priv *priv,
 	priv->sig_cpu = dma_alloc_coherent(dev, priv->sig_bytes, &priv->sig_dma, GFP_KERNEL);
 	priv->cmdq_bytes = VOLT_CMDQ_TOTAL_BYTES;
 	priv->cmdq_cpu = dma_alloc_coherent(dev, priv->cmdq_bytes, &priv->cmdq_dma, GFP_KERNEL);
-	priv->meta_cpu = dma_alloc_coherent(dev, 4096, &priv->meta_dma, GFP_KERNEL);
-	if (!priv->bl_cpu || !priv->fmc_cpu || !priv->sig_cpu || !priv->cmdq_cpu || !priv->meta_cpu) {
+	priv->meta_cpu = dma_alloc_coherent(dev, VOLT_META_TOTAL_BYTES, &priv->meta_dma, GFP_KERNEL);
+	priv->elem_buf = vzalloc(VOLT_ELEM_BUF_BYTES);
+	if (!priv->bl_cpu || !priv->fmc_cpu || !priv->sig_cpu || !priv->cmdq_cpu || !priv->meta_cpu || !priv->elem_buf) {
 		ret = -ENOMEM;
 		goto out_err;
 	}
@@ -400,44 +582,222 @@ static int volt_stage_and_boot_gb20x(struct volt_nv_priv *priv,
 	memcpy(priv->fmc_cpu, fmc_fw->data + bl_info.fmc_image_offset, bl_info.fmc_image_size);
 	memcpy(priv->sig_cpu, gsp_fw->data + bl_info.gsp_sig_offset, bl_info.gsp_sig_size);
 	memset(priv->cmdq_cpu, 0, priv->cmdq_bytes);
-	memset(priv->meta_cpu, 0, 4096);
+	memset(priv->meta_cpu, 0, VOLT_META_TOTAL_BYTES);
 
-	/* 4. Encode WPR2/LibOS/FMC structs (dry-run encode first; on Blackwell boot via FSP CoT). */
-	memset(&bres, 0, sizeof(bres));
-	ret = volt_nv_linux_boot_fmc(ops, vram_bytes, &bl_info,
-				     (u64)priv->radix3_dma,
-				     (u64)priv->bl_dma,
-				     (u64)priv->sig_dma,
-				     priv->meta_cpu, (u64)priv->meta_dma,
-				     priv->meta_cpu + 0x100, (u64)priv->meta_dma + 0x100,
-				     priv->meta_cpu + 0x200, (u64)priv->meta_dma + 0x200,
-				     (u64)priv->cmdq_dma,
-				     0,
-				     &bres);
+	/* 4. Populate shared queue page table, pre-boot RPCs (GspSetSystemInfo + SetRegistry), and RMARGS/FMC structs. */
+	memset(&pci_info, 0, sizeof(pci_info));
+	pci_info.bar0_phys = (u64)pci_resource_start(priv->pdev, 0);
+	pci_info.bar1_phys = (u64)pci_resource_start(priv->pdev, 1);
+	pci_info.bar2_phys = (u64)pci_resource_start(priv->pdev, 3);
+	pci_info.domain = (u32)pci_domain_nr(priv->pdev->bus);
+	pci_info.bus = priv->pdev->bus->number;
+	pci_info.dev = PCI_SLOT(priv->pdev->devfn);
+	pci_info.func = PCI_FUNC(priv->pdev->devfn);
+	pci_info.vendor_id = priv->pdev->vendor;
+	pci_info.device_id = priv->pdev->device;
+	pci_info.sub_vendor_id = priv->pdev->subsystem_vendor;
+	pci_info.sub_device_id = priv->pdev->subsystem_device;
+	pci_info.revision = priv->pdev->revision;
+	{
+		int pcie_cap = pci_find_capability(priv->pdev, PCI_CAP_ID_EXP);
+
+		if (pcie_cap) {
+			pci_read_config_dword(priv->pdev, pcie_cap + PCI_EXP_DEVCAP, &devcap_tmp);
+			pci_read_config_dword(priv->pdev, pcie_cap + PCI_EXP_LNKCAP, &pci_info.link_cap);
+			pci_read_config_word(priv->pdev, pcie_cap + PCI_EXP_DEVCTL2, &devctl2_tmp);
+		}
+	}
+	pci_info.devctl2 = devctl2_tmp;
+	pci_info.flr_supported = (devcap_tmp & PCI_EXP_DEVCAP_FLR) ? 1 : 0;
+	pci_info.bar0_64b_supported = (pci_resource_flags(priv->pdev, 0) & IORESOURCE_MEM_64) ? 1 : 0;
+	pci_info.gpu_behind_bridge = (priv->pdev->bus && priv->pdev->bus->self) ? 1 : 0;
+	pci_info.is_primary = 0;
+
+	/* 3b. Optional R620 external bindata (`ucodes_ga10x.bin`) scatter-gather Radix-3 staging. */
+	if (ucodes_fw_path && ucodes_fw_path[0] != '\0') {
+		u64 *bd_dmas_u64 = NULL;
+		size_t bd_pages, bd_l2, bd_l1, bd_r3_pages;
+
+		ret = request_firmware(&ucodes_fw, ucodes_fw_path, dev);
+		if (ret) {
+			dev_warn(dev, "volt_nv: %s not found (%d)\n", ucodes_fw_path, ret);
+			goto out_err;
+		}
+		bd_pages = DIV_ROUND_UP(ucodes_fw->size, PAGE_SIZE);
+		priv->bd_pages = vzalloc(bd_pages * sizeof(*priv->bd_pages));
+		priv->bd_page_dmas = vzalloc(bd_pages * sizeof(*priv->bd_page_dmas));
+		bd_dmas_u64 = vzalloc(bd_pages * sizeof(*bd_dmas_u64));
+		if (!priv->bd_pages || !priv->bd_page_dmas || !bd_dmas_u64) {
+			vfree(bd_dmas_u64);
+			ret = -ENOMEM;
+			goto out_err;
+		}
+		priv->bd_num_pages = bd_pages;
+		for (i = 0; i < bd_pages; i++) {
+			size_t off = i * PAGE_SIZE;
+			size_t copy_len = min_t(size_t, PAGE_SIZE, ucodes_fw->size - off);
+			dma_addr_t dma;
+
+			priv->bd_pages[i] = alloc_page(GFP_KERNEL | __GFP_ZERO);
+			if (!priv->bd_pages[i]) {
+				vfree(bd_dmas_u64);
+				ret = -ENOMEM;
+				goto out_err;
+			}
+			memcpy(page_address(priv->bd_pages[i]), ucodes_fw->data + off, copy_len);
+			dma = dma_map_page(dev, priv->bd_pages[i], 0, PAGE_SIZE, DMA_TO_DEVICE);
+			if (dma_mapping_error(dev, dma)) {
+				vfree(bd_dmas_u64);
+				ret = -EIO;
+				goto out_err;
+			}
+			priv->bd_page_dmas[i] = dma;
+			bd_dmas_u64[i] = (u64)dma;
+		}
+		bd_l2 = DIV_ROUND_UP(bd_pages, 512);
+		bd_l1 = DIV_ROUND_UP(bd_l2, 512);
+		bd_r3_pages = 1 + bd_l1 + bd_l2;
+		priv->bd_radix3_bytes = bd_r3_pages * PAGE_SIZE;
+		priv->bd_radix3_cpu = dma_alloc_coherent(dev, priv->bd_radix3_bytes,
+							 &priv->bd_radix3_dma, GFP_KERNEL);
+		if (!priv->bd_radix3_cpu) {
+			vfree(bd_dmas_u64);
+			ret = -ENOMEM;
+			goto out_err;
+		}
+		ret = volt_nv_linux_build_radix3_sg(priv->bd_radix3_cpu, priv->bd_radix3_bytes,
+						    (u64)priv->bd_radix3_dma, bd_dmas_u64, bd_pages);
+		vfree(bd_dmas_u64);
+		if (ret) {
+			dev_err(dev, "volt_nv: bindata Radix-3 build failed: %d\n", ret);
+			goto out_err;
+		}
+		priv->bd_size = (u64)ucodes_fw->size;
+		dev_info(dev, "volt_nv: staged bindata %s (%llu KiB, %zu pages -> %zu tbl @ 0x%llx)\n",
+			 ucodes_fw_path, (unsigned long long)(priv->bd_size >> 10),
+			 bd_pages, bd_r3_pages, (unsigned long long)priv->bd_radix3_dma);
+	}
+
+	ret = volt_nv_linux_prep_gsp_init(&pci_info, vram_bytes, &bl_info,
+					  (u64)priv->radix3_dma,
+					  (u64)priv->bl_dma,
+					  (u64)priv->sig_dma,
+					  (u64)priv->bd_radix3_dma,
+					  priv->bd_size,
+					  priv->meta_cpu, (u64)priv->meta_dma,
+					  priv->cmdq_cpu, (u64)priv->cmdq_dma,
+					  priv->cmdq_bytes);
+	if (ret) {
+		dev_err(dev, "volt_nv: prep_gsp_init failed: %d\n", ret);
+		goto out_err;
+	}
 
 	dev_info(dev,
-		 "volt_nv: SG-Radix3 (%zu pages -> %zu tbl pages @ 0x%llx), bl_dma=0x%llx, fmc_dma=0x%llx, sig_dma=0x%llx\n",
+		 "volt_nv: SG-Radix3 (%zu pages -> %zu tbl pages @ 0x%llx), bl_dma=0x%llx, fmc_dma=0x%llx, sig_dma=0x%llx, meta_dma=0x%llx, cmdq_dma=0x%llx\n",
 		 num_pages, total_r3_pages,
 		 (unsigned long long)priv->radix3_dma,
 		 (unsigned long long)priv->bl_dma,
 		 (unsigned long long)priv->fmc_dma,
-		 (unsigned long long)priv->sig_dma);
+		 (unsigned long long)priv->sig_dma,
+		 (unsigned long long)priv->meta_dma,
+		 (unsigned long long)priv->cmdq_dma);
 
 	if (boot_gsp) {
+		if (diag_mode == 1)
+			*(u32 *)(priv->meta_cpu + 0x2000) = 0; /* corrupt GspFmcBootParams.magic */
+		else if (diag_mode == 2)
+			*(u64 *)(priv->meta_cpu + 0x0000) = 0; /* corrupt GspFwWprMeta.magic */
+		else if (diag_mode == 3)
+			*(u64 *)(priv->meta_cpu + 0x0050) = 0; /* zero GspFwWprMeta.sizeOfSignature */
+
 		memset(&cot_res, 0, sizeof(cot_res));
 		ret = volt_nv_linux_fsp_cot_boot(ops,
 						 fmc_fw->data, fmc_fw->size,
 						 (u64)priv->fmc_dma,
-						 (u64)priv->meta_dma + 0x200,
+						 (u64)priv->meta_dma + 0x2000,
 						 &cot_res);
 		dev_info(dev,
-			 "volt_nv: FSP CoT boot (ret=%d, scratch=0x%08x, task=0x%x, cmd=0x%x, err=0x%08x, post_CPUCTL=0x%08x)\n",
-			 ret, cot_res.fsp_boot_scratch,
-			 cot_res.task_id, cot_res.cmd_nvdm_type, cot_res.error_code,
-			 cot_res.post_gsp_cpuctl);
+			 "volt_nv: FSP CoT boot (diag=%u, ret=%d, scratch=0x%08x, err=0x%08x, CPUCTL=0x%08x, BR=0x%x, MBOX0=0x%08x, MBOX1=0x%08x, SW37=0x%08x, HWCFG2=0x%08x, WPR2=[0x%08x..0x%08x], wpr_ver=0x%llx)\n",
+			 diag_mode, ret, cot_res.fsp_boot_scratch, cot_res.error_code,
+			 cot_res.post_gsp_cpuctl, cot_res.post_br_retcode,
+			 cot_res.post_mbox0, cot_res.post_mbox1, cot_res.fmc_sw_scratch_err,
+			 cot_res.post_hwcfg2, cot_res.post_wpr2_lo, cot_res.post_wpr2_hi,
+			 (unsigned long long)(*(u64 *)(priv->meta_cpu + 0xF8)));
+
+		if (ret == 0 && cot_res.error_code == 0) {
+			u32 post_cpuctl, post_mbox0, post_sw37;
+			u64 put_init, put_intr, put_rm, put_root;
+
+			memset(&priv->init_sum, 0, sizeof(priv->init_sum));
+			ret = volt_nv_linux_poll_gsp_init(ops, &pci_info, (u64)priv->meta_dma,
+							  priv->cmdq_cpu, priv->cmdq_bytes,
+							  priv->elem_buf, VOLT_ELEM_BUF_BYTES,
+							  5000, &priv->init_sum);
+			post_cpuctl = volt_bar0_read32(priv, 0x00111388);
+			post_mbox0 = volt_bar0_read32(priv, 0x00110040);
+			post_sw37 = volt_bar0_read32(priv, 0x000014DC);
+			put_init = *(volatile u64 *)(priv->meta_cpu + 0x04000);
+			put_intr = *(volatile u64 *)(priv->meta_cpu + 0x14000);
+			put_rm   = *(volatile u64 *)(priv->meta_cpu + 0x24000);
+			put_root = *(volatile u64 *)(priv->meta_cpu + 0x54000);
+
+			if (ret == 0 && priv->init_sum.init_done) {
+				const struct volt_gsp_static_config *sc = &priv->init_sum.static_cfg;
+
+				priv->gsp_running = true;
+				dev_info(dev,
+					 "volt_nv: GSP_INIT OK! (status=0x%x, resp=%u B, static_ok=%u, msgs=%u, cmdq=[t=%u,h=%u], msgq=[t=%u,h=%u])\n",
+					 priv->init_sum.gsp_init_status,
+					 priv->init_sum.gsp_init_resp_bytes,
+					 priv->init_sum.static_config_ok,
+					 priv->init_sum.msgs_received,
+					 priv->init_sum.cmdq_read_ptr, priv->init_sum.cmdq_write_ptr,
+					 priv->init_sum.msgq_read_ptr, priv->init_sum.msgq_write_ptr);
+				dev_info(dev,
+					 "volt_nv: GSP static: name=\"%.63s\" fb=%llu MiB regions=%u bar1_pde=0x%llx bar2_pde=0x%llx nonWprOff=0x%llx frtsOff=0x%llx\n",
+					 (const char *)sc->gpu_name,
+					 (unsigned long long)(sc->fb_length >> 20),
+					 sc->num_fb_regions,
+					 (unsigned long long)sc->bar1_pde_base,
+					 (unsigned long long)sc->bar2_pde_base,
+					 (unsigned long long)sc->non_wpr_heap_offset,
+					 (unsigned long long)sc->frts_offset);
+				dev_info(dev,
+					 "volt_nv: GSP handles: client=0x%08x dev=0x%08x subdev=0x%08x vbios=%02x.%02x.%02x.%02x.%02x sku_board=0x%x pdi=0x%llx\n",
+					 sc->internal_client, sc->internal_device, sc->internal_subdevice,
+					 (sc->vbios_revision >> 24) & 0xff,
+					 (sc->vbios_revision >> 16) & 0xff,
+					 (sc->vbios_revision >> 8) & 0xff,
+					 sc->vbios_revision & 0xff,
+					 sc->vbios_oem_revision & 0xff,
+					 sc->sku_board_id,
+					 (unsigned long long)sc->pdi);
+			} else {
+				const u64 *lrm = (const u64 *)(priv->meta_cpu + 0x24000);
+				u64 prm = put_rm;
+				u32 ri;
+
+				dma_rmb();
+				for (ri = prm > 200 ? (u32)(prm - 199) : 1; ri <= prm && ri < 8192; ri++)
+					dev_info(dev, "volt_nv: LOGRM[%u]=%016llx\n", ri, READ_ONCE(lrm[ri]));
+				dev_info(dev,
+					 "volt_nv: GSP-RM init poll FAILED (ret=%d, status=0x%x, resp=%u B, msgs=%u, last=0x%x, cmdq=[t=%u,h=%u], msgq=[t=%u,h=%u], CPUCTL=0x%x, MBOX0=0x%x, SW37=0x%x, LOG=[init=%llu,intr=%llu,rm=%llu,root=%llu])\n",
+					 ret, priv->init_sum.gsp_init_status,
+					 priv->init_sum.gsp_init_resp_bytes,
+					 priv->init_sum.msgs_received,
+					 priv->init_sum.last_rpc_fn,
+					 priv->init_sum.cmdq_read_ptr, priv->init_sum.cmdq_write_ptr,
+					 priv->init_sum.msgq_read_ptr, priv->init_sum.msgq_write_ptr,
+					 post_cpuctl, post_mbox0, post_sw37,
+					 (unsigned long long)put_init, (unsigned long long)put_intr,
+					 (unsigned long long)put_rm, (unsigned long long)put_root);
+			}
+		}
 	}
 
 	vfree(page_dmas_u64);
+	if (ucodes_fw)
+		release_firmware(ucodes_fw);
 	release_firmware(fmc_fw);
 	release_firmware(bl_fw);
 	release_firmware(gsp_fw);
@@ -447,6 +807,8 @@ out_err:
 	vfree(page_dmas_u64);
 	volt_free_gsp_dma(priv);
 out_release_fw:
+	if (ucodes_fw)
+		release_firmware(ucodes_fw);
 	if (fmc_fw)
 		release_firmware(fmc_fw);
 	if (bl_fw)
@@ -500,6 +862,7 @@ static int volt_nv_pci_probe(struct pci_dev *pdev,
 	ops.sleep_us = volt_sleep_us;
 	ops.dma_alloc_coherent = volt_dma_alloc_coherent;
 	ops.dma_free_coherent = volt_dma_free_coherent;
+	priv->hal_ops = ops;
 
 	ret = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(47));
 	if (ret) {
@@ -544,8 +907,18 @@ static void volt_nv_pci_remove(struct pci_dev *pdev)
 {
 	struct volt_nv_priv *priv = pci_get_drvdata(pdev);
 
-	if (priv)
+	if (priv) {
+		if (priv->gsp_running && priv->cmdq_cpu && priv->elem_buf) {
+			int sret = volt_nv_linux_gsp_suspend(&priv->hal_ops,
+							     priv->cmdq_cpu, priv->cmdq_bytes,
+							     priv->elem_buf, VOLT_ELEM_BUF_BYTES,
+							     &priv->init_sum, 3000);
+			dev_info(&pdev->dev, "volt_nv: GSP_SUSPEND on remove: ret=%d (MBOX0=0x%08x)\n",
+				 sret, volt_bar0_read32(priv, 0x00110040));
+			priv->gsp_running = false;
+		}
 		volt_free_gsp_dma(priv);
+	}
 	dev_info(&pdev->dev, "volt_nv: removing NVIDIA device 10de:%04x\n",
 		 pdev->device);
 }

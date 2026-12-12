@@ -8,6 +8,7 @@
 pub mod fmc;
 pub mod fsp;
 pub mod fw;
+pub mod msgq;
 pub mod payload;
 pub mod queue;
 pub mod radix3;
@@ -36,9 +37,11 @@ pub use radix3::{
 pub use rpc::{GSP_RPC_HEADER_VERSION, GSP_RPC_SIGNATURE, GspRpcHeader, RpcFunction};
 pub use sequencer::{CpuSequencerHeader, SeqCmd, execute_cpu_sequencer};
 pub use wpr::{
-    GSP_FW_WPR_META_MAGIC, GSP_FW_WPR_META_REV_1, GSP_FW_WPR_META_REV_2, GspArgumentsCached,
-    GspFwWprMeta, GspMsgQueueInitArgs, LibosMemoryRegionInitArgument, LibosRegionKind,
-    LibosRegionLoc,
+    GB20X_FRTS_VIDMEM_OFFSET_R620, GB20X_NON_WPR_HEAP_SIZE_R620, GB20X_PMU_RESERVED_SIZE_R620,
+    GB20X_VGA_WORKSPACE_SIZE, GSP_ARGUMENTS_MAGIC, GSP_FW_WPR_META_MAGIC, GSP_FW_WPR_META_REV_1,
+    GSP_FW_WPR_META_REV_2, GspArgumentsCached, GspFwWprMeta, GspMsgQueueInitArgs,
+    LibosMemoryRegionInitArgument, LibosRegionKind, LibosRegionLoc, MsgqTxHeaderV2,
+    init_shared_queue_page_table,
 };
 
 use volt_core::{Error, Result};

@@ -109,7 +109,10 @@ pub fn execute_cpu_sequencer<M: MmioRegion, C: Clock>(
 ) -> Result<CpuSequencerHeader> {
     let mut view = ByteView::new(payload);
     let mut header = CpuSequencerHeader::decode(&mut view)?;
-    let cmd_bytes = (header.buffer_size_dwords as usize)
+    if header.buffer_size_dwords == 0 || header.cmd_index >= header.buffer_size_dwords {
+        return Err(Error::InvalidEncoding);
+    }
+    let cmd_bytes = (header.cmd_index as usize)
         .checked_mul(4)
         .ok_or(Error::InvalidEncoding)?;
     let cmd_slice = view.read_bytes(cmd_bytes)?;
@@ -231,10 +234,11 @@ mod tests {
     fn execute_sequencer_write_modify_delay_store() {
         let mut payload = [0u8; 128];
         let mut w = ByteWriter::new(&mut payload);
-        // Header: 12 dwords of commands:
-        //   RegWrite (3 dwords) + RegModify (4 dwords) + DelayUs (2 dwords) + RegStore (3 dwords) = 12
+        // Header: buffer_size_dwords includes the header itself (13 = 1 + 12),
+        // cmd_index = dwords of commands to execute (12):
+        //   RegWrite (3) + RegModify (4) + DelayUs (2) + RegStore (3) = 12
+        w.write_u32_le(13).unwrap();
         w.write_u32_le(12).unwrap();
-        w.write_u32_le(0).unwrap();
         for _ in 0..8 {
             w.write_u32_le(0).unwrap();
         }

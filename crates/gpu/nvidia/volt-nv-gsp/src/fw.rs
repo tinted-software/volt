@@ -201,16 +201,16 @@ impl<'a> NvFwBootloader<'a> {
 
         let desc = slice_checked(bytes, header_offset, 64)?;
         let desc_version = read_u32_at(desc, 0)?;
-        // RM_RISCV_UCODE_DESC (v3/v5):
+        // RM_RISCV_UCODE_DESC (v3/v5, matching `rmRiscvUcode.h`):
         // +0x20: manifestOffset, +0x24: manifestSize
-        // +0x28: monitorCodeOffset, +0x2C: monitorCodeSize
-        // +0x30: monitorDataOffset, +0x34: monitorDataSize
+        // +0x28: monitorDataOffset, +0x2C: monitorDataSize
+        // +0x30: monitorCodeOffset, +0x34: monitorCodeSize
         let manifest_offset = read_u32_at(desc, 0x20)?;
         let manifest_size = read_u32_at(desc, 0x24)?;
-        let monitor_code_offset = read_u32_at(desc, 0x28)?;
-        let monitor_code_size = read_u32_at(desc, 0x2C)?;
-        let monitor_data_offset = read_u32_at(desc, 0x30)?;
-        let monitor_data_size = read_u32_at(desc, 0x34)?;
+        let monitor_data_offset = read_u32_at(desc, 0x28)?;
+        let monitor_data_size = read_u32_at(desc, 0x2C)?;
+        let monitor_code_offset = read_u32_at(desc, 0x30)?;
+        let monitor_code_size = read_u32_at(desc, 0x34)?;
 
         let data = slice_checked(bytes, data_offset, data_size)?;
         Ok(Self {
