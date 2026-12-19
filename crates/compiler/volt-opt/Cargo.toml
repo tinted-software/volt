@@ -15,5 +15,8 @@ std = ["alloc", "volt-core/std", "volt-ir/std"]
 volt-core = { workspace = true }
 volt-ir = { workspace = true }
 
+[dev-dependencies]
+volt-ir = { workspace = true, features = ["alloc"] }
+
 [lints]
 workspace = true
