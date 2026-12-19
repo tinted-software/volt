@@ -5,7 +5,7 @@ extern crate alloc;
 use alloc::sync::Arc;
 use core::cell::{Cell, RefCell};
 use core::ffi::{CStr, c_char, c_void};
-use core::ptr::{null, null_mut, without_provenance_mut};
+use core::ptr::{from_ref, null, null_mut, without_provenance_mut};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -14,25 +14,26 @@ use volt_intel_gen9::{Device, MAX_SURFACE_HEIGHT, MAX_SURFACE_WIDTH, Surface};
 
 use crate::gl::{self, Context};
 
-type EglBoolean = u32;
-type EglEnum = u32;
-type EglInt = i32;
-type Handle = *mut c_void;
+pub(super) type EglBoolean = u32;
+pub(super) type EglEnum = u32;
+pub(super) type EglInt = i32;
+pub(super) type Handle = *mut c_void;
 
-const FALSE: EglBoolean = 0;
-const TRUE: EglBoolean = 1;
+pub(super) const FALSE: EglBoolean = 0;
+pub(super) const TRUE: EglBoolean = 1;
 const SUCCESS: EglInt = 0x3000;
 const NOT_INITIALIZED: EglInt = 0x3001;
 const BAD_ACCESS: EglInt = 0x3002;
 const BAD_ALLOC: EglInt = 0x3003;
-const BAD_ATTRIBUTE: EglInt = 0x3004;
+pub(super) const BAD_ATTRIBUTE: EglInt = 0x3004;
 const BAD_CONFIG: EglInt = 0x3005;
 const BAD_CONTEXT: EglInt = 0x3006;
 const BAD_CURRENT_SURFACE: EglInt = 0x3007;
 const BAD_DISPLAY: EglInt = 0x3008;
 const BAD_MATCH: EglInt = 0x3009;
 const BAD_NATIVE_PIXMAP: EglInt = 0x300a;
-const BAD_PARAMETER: EglInt = 0x300c;
+const BAD_NATIVE_WINDOW: EglInt = 0x300b;
+pub(super) const BAD_PARAMETER: EglInt = 0x300c;
 const BAD_SURFACE: EglInt = 0x300d;
 
 const BUFFER_SIZE: EglInt = 0x3020;
@@ -58,7 +59,7 @@ const TRANSPARENT_TYPE: EglInt = 0x3034;
 const TRANSPARENT_BLUE_VALUE: EglInt = 0x3035;
 const TRANSPARENT_GREEN_VALUE: EglInt = 0x3036;
 const TRANSPARENT_RED_VALUE: EglInt = 0x3037;
-const NONE: EglInt = 0x3038;
+pub(super) const NONE: EglInt = 0x3038;
 const BIND_TO_TEXTURE_RGB: EglInt = 0x3039;
 const BIND_TO_TEXTURE_RGBA: EglInt = 0x303a;
 const MIN_SWAP_INTERVAL: EglInt = 0x303b;
@@ -75,12 +76,13 @@ const NON_CONFORMANT_CONFIG: EglInt = 0x3051;
 const TRANSPARENT_RGB: EglInt = 0x3052;
 const VENDOR: EglInt = 0x3053;
 const VERSION: EglInt = 0x3054;
-const EXTENSIONS: EglInt = 0x3055;
+pub(super) const EXTENSIONS: EglInt = 0x3055;
 const HEIGHT: EglInt = 0x3056;
 const WIDTH: EglInt = 0x3057;
 const LARGEST_PBUFFER: EglInt = 0x3058;
 const DRAW: EglInt = 0x3059;
 const READ: EglInt = 0x305a;
+const CORE_NATIVE_ENGINE: EglInt = 0x305b;
 const NO_TEXTURE: EglInt = 0x305c;
 const TEXTURE_FORMAT: EglInt = 0x3080;
 const TEXTURE_TARGET: EglInt = 0x3081;
@@ -98,19 +100,20 @@ const VERTICAL_RESOLUTION: EglInt = 0x3091;
 const PIXEL_ASPECT_RATIO: EglInt = 0x3092;
 const SWAP_BEHAVIOR: EglInt = 0x3093;
 const BUFFER_PRESERVED: EglInt = 0x3094;
+const BUFFER_DESTROYED: EglInt = 0x3095;
 const RGB_BUFFER: EglInt = 0x308e;
 const LUMINANCE_BUFFER: EglInt = 0x308f;
 const CONTEXT_CLIENT_TYPE: EglInt = 0x3097;
 const CONTEXT_CLIENT_VERSION: EglInt = 0x3098;
 const MULTISAMPLE_RESOLVE: EglInt = 0x3099;
 const MULTISAMPLE_RESOLVE_DEFAULT: EglInt = 0x309a;
-const OPENGL_API: EglEnum = 0x30a2;
+const MULTISAMPLE_RESOLVE_BOX: EglInt = 0x309b;
+pub(super) const OPENGL_API: EglEnum = 0x30a2;
 
 const DONT_CARE: EglInt = -1;
 const PBUFFER_BIT: EglInt = 0x0001;
 const OPENGL_BIT: EglInt = 0x0008;
 const CONFIG_NUMBER: EglInt = 1;
-const DEFAULT_DISPLAY: usize = 1;
 
 macro_rules! egl_try {
     ($result:expr, $failure:expr) => {
@@ -124,6 +127,7 @@ macro_rules! egl_try {
 struct SurfaceEntry {
     surface: Arc<Surface>,
     bound: bool,
+    swap_behavior: EglInt,
 }
 
 impl SurfaceEntry {
@@ -150,7 +154,7 @@ impl Display {
             config: 0,
             contexts: HashMap::new(),
             surfaces: HashMap::new(),
-            next_handle: DEFAULT_DISPLAY + 1,
+            next_handle: 1,
         }
     }
 
@@ -202,13 +206,9 @@ struct ThreadState {
 }
 
 impl ThreadState {
-    fn current_for_api(&self) -> Option<&Binding> {
-        self.current.as_ref().filter(|_| self.api == OPENGL_API)
-    }
-
     fn release_current(&mut self) -> Result<(), EglInt> {
         if let Some(binding) = self.current.take() {
-            let mut display = display(handle(DEFAULT_DISPLAY), false)?;
+            let mut display = display(display_handle(), false)?;
             binding.release(&mut display, None);
         }
         Ok(())
@@ -239,7 +239,7 @@ pub(crate) fn with_current<R>(f: impl FnOnce(&mut Context, &Device, &Surface) ->
     })
 }
 
-fn fail<T>(error: EglInt, result: T) -> T {
+pub(super) fn fail<T>(error: EglInt, result: T) -> T {
     ERROR.set(error);
     result
 }
@@ -249,8 +249,13 @@ fn handle(id: usize) -> Handle {
     without_provenance_mut(id)
 }
 
+fn display_handle() -> Handle {
+    // libEGL keys its display table by the handle alone, across all vendors.
+    from_ref(&DISPLAY).cast_mut().cast()
+}
+
 fn display(dpy: Handle, require_initialized: bool) -> Result<MutexGuard<'static, Display>, EglInt> {
-    if dpy.addr() != DEFAULT_DISPLAY {
+    if dpy != display_handle() {
         return Err(BAD_DISPLAY);
     }
     let display = DISPLAY
@@ -296,11 +301,16 @@ impl Iterator for Attributes {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn eglGetDisplay(native_display: Handle) -> Handle {
-    if !native_display.is_null() {
-        return null_mut();
+    if native_display.is_null() {
+        default_display()
+    } else {
+        null_mut()
     }
+}
+
+pub(super) fn default_display() -> Handle {
     DISPLAY.get_or_init(|| Mutex::new(Display::new()));
-    handle(DEFAULT_DISPLAY)
+    display_handle()
 }
 
 /// Non-null output pointers must be writable EGLints.
@@ -360,6 +370,10 @@ pub extern "C" fn eglGetError() -> EglInt {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn eglQueryString(dpy: Handle, name: EglInt) -> *const c_char {
+    query_string(dpy, name)
+}
+
+pub(super) fn query_string(dpy: Handle, name: EglInt) -> *const c_char {
     let _display = egl_try!(display(dpy, true), null());
     match name {
         VENDOR => c"Volt".as_ptr(),
@@ -557,9 +571,21 @@ pub unsafe extern "C" fn eglCreateContext(
     share: Handle,
     attributes: *const EglInt,
 ) -> Handle {
+    let api = THREAD.with_borrow(|thread| thread.api);
+    unsafe { create_context(dpy, config, share, attributes, api) }
+}
+
+/// `attributes` must be null or a readable, EGL_NONE-terminated attribute list.
+pub(super) unsafe fn create_context(
+    dpy: Handle,
+    config: Handle,
+    share: Handle,
+    attributes: *const EglInt,
+    api: EglEnum,
+) -> Handle {
     let mut display = egl_try!(display(dpy, true), null_mut());
     egl_try!(display.validate_config(config), null_mut());
-    if eglQueryAPI() != OPENGL_API {
+    if api != OPENGL_API {
         return fail(BAD_MATCH, null_mut());
     }
     if !share.is_null() {
@@ -629,9 +655,72 @@ pub unsafe extern "C" fn eglCreatePbufferSurface(
         SurfaceEntry {
             surface: Arc::new(surface),
             bound: false,
+            swap_behavior: BUFFER_PRESERVED,
         },
     );
     handle(id)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn eglCreatePbufferFromClientBuffer(
+    dpy: Handle,
+    _buffer_type: EglEnum,
+    _buffer: Handle,
+    config: Handle,
+    _attributes: *const EglInt,
+) -> Handle {
+    let display = egl_try!(display(dpy, true), null_mut());
+    egl_try!(display.validate_config(config), null_mut());
+    // No client buffer type (including OpenVG images) is supported.
+    fail(BAD_PARAMETER, null_mut())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn eglCreateWindowSurface(
+    dpy: Handle,
+    config: Handle,
+    _window: usize,
+    _attributes: *const EglInt,
+) -> Handle {
+    let display = egl_try!(display(dpy, true), null_mut());
+    egl_try!(display.validate_config(config), null_mut());
+    fail(BAD_NATIVE_WINDOW, null_mut())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn eglCreatePixmapSurface(
+    dpy: Handle,
+    config: Handle,
+    _pixmap: usize,
+    _attributes: *const EglInt,
+) -> Handle {
+    let display = egl_try!(display(dpy, true), null_mut());
+    egl_try!(display.validate_config(config), null_mut());
+    fail(BAD_NATIVE_PIXMAP, null_mut())
+}
+
+// The platform entry points take EGLAttrib* (core) or EGLint* (EXT). Neither
+// list is read because the surfaceless platform has no native surfaces.
+#[cfg(feature = "capi")]
+pub(super) extern "C" fn create_platform_window_surface(
+    dpy: Handle,
+    _config: Handle,
+    _window: Handle,
+    _attributes: *const c_void,
+) -> Handle {
+    let _display = egl_try!(display(dpy, true), null_mut());
+    fail(BAD_NATIVE_WINDOW, null_mut())
+}
+
+#[cfg(feature = "capi")]
+pub(super) extern "C" fn create_platform_pixmap_surface(
+    dpy: Handle,
+    _config: Handle,
+    _pixmap: Handle,
+    _attributes: *const c_void,
+) -> Handle {
+    let _display = egl_try!(display(dpy, true), null_mut());
+    fail(BAD_NATIVE_PIXMAP, null_mut())
 }
 
 #[unsafe(no_mangle)]
@@ -654,9 +743,7 @@ fn bind_current(
         if !draw.is_null() || !read.is_null() {
             return Err(BAD_MATCH);
         }
-        if thread.api == OPENGL_API
-            && let Some(binding) = thread.current.take()
-        {
+        if let Some(binding) = thread.current.take() {
             binding.release(display, None);
         }
         return Ok(());
@@ -727,7 +814,8 @@ pub extern "C" fn eglMakeCurrent(
 pub extern "C" fn eglGetCurrentContext() -> Handle {
     THREAD.with_borrow(|thread| {
         thread
-            .current_for_api()
+            .current
+            .as_ref()
             .map_or(null_mut(), |b| handle(b.context_id))
     })
 }
@@ -736,8 +824,9 @@ pub extern "C" fn eglGetCurrentContext() -> Handle {
 pub extern "C" fn eglGetCurrentDisplay() -> Handle {
     THREAD.with_borrow(|thread| {
         thread
-            .current_for_api()
-            .map_or(null_mut(), |_| handle(DEFAULT_DISPLAY))
+            .current
+            .as_ref()
+            .map_or(null_mut(), |_| display_handle())
     })
 }
 
@@ -748,7 +837,8 @@ pub extern "C" fn eglGetCurrentSurface(which: EglInt) -> Handle {
     }
     THREAD.with_borrow(|thread| {
         thread
-            .current_for_api()
+            .current
+            .as_ref()
             .map_or(null_mut(), |b| handle(b.surface_id))
     })
 }
@@ -797,11 +887,11 @@ pub unsafe extern "C" fn eglQuerySurface(
     value: *mut EglInt,
 ) -> EglBoolean {
     let display = egl_try!(display(dpy, true), FALSE);
-    let surface = &egl_try!(
+    let entry = egl_try!(
         display.surfaces.get(&surface.addr()).ok_or(BAD_SURFACE),
         FALSE
-    )
-    .surface;
+    );
+    let surface = &entry.surface;
     let result = match attribute {
         CONFIG_ID => Some(CONFIG_NUMBER),
         WIDTH => Some(surface.width() as EglInt),
@@ -812,11 +902,72 @@ pub unsafe extern "C" fn eglQuerySurface(
         VG_ALPHA_FORMAT => Some(VG_ALPHA_FORMAT_NONPRE),
         RENDER_BUFFER => Some(BACK_BUFFER),
         HORIZONTAL_RESOLUTION | VERTICAL_RESOLUTION | PIXEL_ASPECT_RATIO => Some(-1),
-        SWAP_BEHAVIOR => Some(BUFFER_PRESERVED),
+        SWAP_BEHAVIOR => Some(entry.swap_behavior),
         MULTISAMPLE_RESOLVE => Some(MULTISAMPLE_RESOLVE_DEFAULT),
         _ => None,
     };
     unsafe { write_attrib(value, result) }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn eglSurfaceAttrib(
+    dpy: Handle,
+    surface: Handle,
+    attribute: EglInt,
+    value: EglInt,
+) -> EglBoolean {
+    let mut display = egl_try!(display(dpy, true), FALSE);
+    let entry = egl_try!(
+        display.surfaces.get_mut(&surface.addr()).ok_or(BAD_SURFACE),
+        FALSE
+    );
+    match (attribute, value) {
+        (MIPMAP_LEVEL, _) => fail(BAD_PARAMETER, FALSE), // EGL requires a GLES surface.
+        (MULTISAMPLE_RESOLVE, MULTISAMPLE_RESOLVE_BOX) | (SWAP_BEHAVIOR, BUFFER_PRESERVED) => {
+            fail(BAD_MATCH, FALSE) // The config advertises neither capability bit.
+        }
+        (MULTISAMPLE_RESOLVE, MULTISAMPLE_RESOLVE_DEFAULT) => TRUE,
+        (SWAP_BEHAVIOR, BUFFER_DESTROYED) => {
+            entry.swap_behavior = BUFFER_DESTROYED;
+            TRUE
+        }
+        _ => fail(BAD_ATTRIBUTE, FALSE),
+    }
+}
+
+fn reject_tex_image(dpy: Handle) -> EglBoolean {
+    let _display = egl_try!(display(dpy, true), FALSE);
+    // EGL 1.4 requires a surface supporting OpenGL ES for texture binding.
+    fail(BAD_SURFACE, FALSE)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn eglBindTexImage(dpy: Handle, _surface: Handle, _buffer: EglInt) -> EglBoolean {
+    reject_tex_image(dpy)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn eglReleaseTexImage(dpy: Handle, _surface: Handle, _buffer: EglInt) -> EglBoolean {
+    reject_tex_image(dpy)
+}
+
+fn current_draw_surface(surface: Handle) -> bool {
+    THREAD.with_borrow(|thread| {
+        thread
+            .current
+            .as_ref()
+            .is_some_and(|b| b.surface_id == surface.addr())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn eglCopyBuffers(dpy: Handle, surface: Handle, _target: usize) -> EglBoolean {
+    let display = egl_try!(display(dpy, true), FALSE);
+    if !display.surfaces.contains_key(&surface.addr()) || !current_draw_surface(surface) {
+        return fail(BAD_SURFACE, FALSE);
+    }
+    // No native pixmaps exist on this platform.
+    fail(BAD_NATIVE_PIXMAP, FALSE)
 }
 
 #[unsafe(no_mangle)]
@@ -829,7 +980,8 @@ pub extern "C" fn eglSwapBuffers(dpy: Handle, surface: Handle) -> EglBoolean {
     // A pbuffer has no window to post to. Complete rendering without changing its contents.
     let result = THREAD.with_borrow(|thread| {
         let binding = thread
-            .current_for_api()
+            .current
+            .as_ref()
             .filter(|b| b.surface_id == surface.addr())
             .ok_or(BAD_SURFACE)?;
         binding
@@ -843,25 +995,65 @@ pub extern "C" fn eglSwapBuffers(dpy: Handle, surface: Handle) -> EglBoolean {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn eglSwapInterval(dpy: Handle, _interval: EglInt) -> EglBoolean {
-    let _display = egl_try!(display(dpy, true), FALSE);
-    if eglGetCurrentContext().is_null() {
-        return fail(BAD_CONTEXT, FALSE);
-    }
+    let display = egl_try!(display(dpy, true), FALSE);
+    let result = THREAD.with_borrow(|thread| {
+        let binding = thread.current.as_ref().ok_or(BAD_CONTEXT)?;
+        if !display.surfaces.contains_key(&binding.surface_id) {
+            return Err(BAD_SURFACE);
+        }
+        Ok(())
+    });
+    egl_try!(result, FALSE);
     // Both config limits are zero, so every interval clamps to zero.
     TRUE
 }
 
+fn wait_current(operation: impl FnOnce(&Binding) -> Result<(), EglInt>) -> EglBoolean {
+    let result = THREAD.with_borrow(|thread| {
+        let Some(binding) = &thread.current else {
+            return Ok(());
+        };
+        let display = display(display_handle(), false)?;
+        if !display.contexts.contains_key(&binding.context_id)
+            || !display.surfaces.contains_key(&binding.surface_id)
+        {
+            return Err(BAD_CURRENT_SURFACE);
+        }
+        drop(display);
+        operation(binding)
+    });
+    egl_try!(result, FALSE);
+    TRUE
+}
+
+fn wait_client() -> EglBoolean {
+    wait_current(|binding| {
+        binding
+            .device
+            .finish(&binding.surface)
+            .map_err(|_| BAD_CURRENT_SURFACE)
+    })
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn eglWaitClient() -> EglBoolean {
-    let result = THREAD.with_borrow(|thread| {
-        thread
-            .current_for_api()
-            .map(|b| b.device.finish(&b.surface))
-    });
-    if let Some(result) = result {
-        egl_try!(result.map_err(|_| BAD_CURRENT_SURFACE), FALSE);
-    }
-    TRUE
+    wait_client()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn eglWaitGL() -> EglBoolean {
+    wait_client()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn eglWaitNative(engine: EglInt) -> EglBoolean {
+    wait_current(|_| {
+        if engine != CORE_NATIVE_ENGINE {
+            return Err(BAD_PARAMETER);
+        }
+        // Pbuffers never receive native rendering commands.
+        Ok(())
+    })
 }
 
 /// `name` must be null or a readable NUL-terminated byte string.
@@ -870,7 +1062,10 @@ pub unsafe extern "C" fn eglGetProcAddress(name: *const c_char) -> *const c_void
     if name.is_null() {
         return null();
     }
-    let name = unsafe { CStr::from_ptr(name) }.to_bytes();
+    proc_address(unsafe { CStr::from_ptr(name) }.to_bytes())
+}
+
+pub(super) fn proc_address(name: &[u8]) -> *const c_void {
     macro_rules! lookup_egl {
         ($($entry:ident),+ $(,)?) => {
             $(if name == stringify!($entry).as_bytes() { return $entry as *const c_void; })+
@@ -891,6 +1086,9 @@ pub unsafe extern "C" fn eglGetProcAddress(name: *const c_char) -> *const c_void
             eglCreateContext,
             eglDestroyContext,
             eglCreatePbufferSurface,
+            eglCreatePbufferFromClientBuffer,
+            eglCreateWindowSurface,
+            eglCreatePixmapSurface,
             eglDestroySurface,
             eglMakeCurrent,
             eglGetCurrentContext,
@@ -899,9 +1097,15 @@ pub unsafe extern "C" fn eglGetProcAddress(name: *const c_char) -> *const c_void
             eglReleaseThread,
             eglQueryContext,
             eglQuerySurface,
+            eglSurfaceAttrib,
+            eglBindTexImage,
+            eglReleaseTexImage,
+            eglCopyBuffers,
             eglSwapBuffers,
             eglSwapInterval,
             eglWaitClient,
+            eglWaitGL,
+            eglWaitNative,
             eglGetProcAddress,
         );
         null()

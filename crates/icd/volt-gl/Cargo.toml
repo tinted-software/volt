@@ -6,6 +6,25 @@ rust-version.workspace = true
 license.workspace = true
 description = "EGL and programmable OpenGL for Intel Gen9"
 
+[package.metadata.capi.header]
+generation = false
+enabled = false
+
+[package.metadata.capi.pkg_config]
+name = "volt-gl"
+filename = "volt-gl"
+
+[package.metadata.capi.library]
+name = "volt_gl"
+version_suffix_components = 1
+
+[package.metadata.capi.library.target.'cfg(target_os = "linux")']
+# Keep driver-internal EGL/GL calls bound to Volt when loaded by GLVND.
+rustflags = "-Clink-arg=-Wl,-Bsymbolic-functions"
+
+[package.metadata.capi.install.data]
+asset = [{ from = "assets/60_volt.json", to = "glvnd/egl_vendor.d" }]
+
 [lib]
 crate-type = ["rlib", "cdylib"]
 
@@ -14,6 +33,7 @@ default = ["std", "intel"]
 alloc = ["volt-shader/alloc"]
 std = ["alloc", "volt-shader/std"]
 intel = ["std", "dep:volt-intel-gen9"]
+capi = ["intel"]
 
 [dependencies]
 volt-shader = { workspace = true }

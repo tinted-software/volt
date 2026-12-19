@@ -14,6 +14,13 @@ mod egl;
     any(target_arch = "x86", target_arch = "x86_64")
 ))]
 mod gl;
+#[cfg(all(
+    feature = "capi",
+    feature = "intel",
+    target_os = "linux",
+    any(target_arch = "x86", target_arch = "x86_64")
+))]
+mod glvnd;
 
 /// Supported OpenGL / GLES API profile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

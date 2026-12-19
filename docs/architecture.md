@@ -45,6 +45,32 @@ attributes and one interpolated `vec4` varying. It is not an OpenGL conformance
 implementation: window surfaces, GLX, textures, depth/stencil, and multisampling
 are not supported by this path.
 
+### Installing the userspace libraries
+
+With `cargo-c` installed, stage the Linux shared libraries and their pkg-config
+files without modifying the host:
+
+```sh
+cargo cinstall -p volt-gl -p volt-vk --library-type cdylib \
+  --prefix=/usr --libdir=/usr/lib --destdir=/tmp/volt-stage
+```
+
+`volt-gl.pc` links directly to `libvolt_gl`; use the system Khronos EGL and GL
+headers. For GLVND dispatch, the install also supplies
+`share/glvnd/egl_vendor.d/60_volt.json`. Leave applications linked to the system
+`libEGL` and `libGL`; Volt does not replace either library. To select Volt from
+the staging directory when testing a headless EGL application, set:
+
+```sh
+export LD_LIBRARY_PATH=/tmp/volt-stage/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+export __EGL_VENDOR_LIBRARY_FILENAMES=/tmp/volt-stage/usr/share/glvnd/egl_vendor.d/60_volt.json
+```
+
+Select `EGL_PLATFORM_SURFACELESS_MESA` with `EGL_DEFAULT_DISPLAY`, then create
+an RGBA8 pbuffer. The Vulkan shared library and `volt-vk.pc` are staged too,
+but `volt-vk` is not registered with the Vulkan loader: it does not yet export
+the Vulkan loader ABI.
+
 ## Zero External Dependencies & `kbuild` Strategy
 
 - The workspace intentionally has **zero crates.io dependencies** and **no proc-macro requirements** in kernel-facing crates.

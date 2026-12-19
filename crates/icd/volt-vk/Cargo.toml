@@ -6,6 +6,18 @@ rust-version.workspace = true
 license.workspace = true
 description = "Vulkan ICD implementation built on volt-nv-umd and volt-shader (Mesa replacement)"
 
+[package.metadata.capi.header]
+generation = false
+enabled = false
+
+[package.metadata.capi.pkg_config]
+name = "volt-vk"
+filename = "volt-vk"
+
+[package.metadata.capi.library]
+name = "volt_vk"
+version_suffix_components = 1
+
 [lib]
 crate-type = ["rlib", "cdylib"]
 
@@ -14,6 +26,7 @@ default = ["std", "nvidia"]
 alloc = ["volt-core/alloc", "volt-shader/alloc", "volt-gpu/alloc"]
 std = ["alloc", "volt-core/std", "volt-shader/std", "volt-gpu/std"]
 nvidia = ["dep:volt-nv-umd"]
+capi = ["std"]
 
 [dependencies]
 volt-core = { workspace = true }
