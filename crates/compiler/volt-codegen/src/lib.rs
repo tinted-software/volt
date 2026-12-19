@@ -2,6 +2,12 @@
 
 #![no_std]
 
+#[cfg(any(feature = "alloc", test))]
+extern crate alloc;
+
+#[cfg(any(feature = "alloc", test))]
+pub mod elf;
+
 use volt_isa::Arch;
 use volt_opt::OptLevel;
 
