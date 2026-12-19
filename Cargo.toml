@@ -88,7 +88,8 @@ float_arithmetic = "warn"
 
 [profile.dev]
 opt-level = 1
-debug = true
+debug = "line-tables-only"
+split-debuginfo = "packed"
 
 [profile.release]
 opt-level = 3
