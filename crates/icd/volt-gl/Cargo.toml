@@ -4,22 +4,42 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "OpenGL / GLES ICD implementation built on volt-nv-umd and volt-shader (Mesa replacement)"
+description = "EGL and programmable OpenGL for Intel Gen9"
+
+[package.metadata.capi.header]
+generation = false
+enabled = false
+
+[package.metadata.capi.pkg_config]
+name = "volt-gl"
+filename = "volt-gl"
+
+[package.metadata.capi.library]
+name = "volt_gl"
+version_suffix_components = 1
+
+[package.metadata.capi.library.target.'cfg(target_os = "linux")']
+# Keep driver-internal EGL/GL calls bound to Volt when loaded by GLVND.
+rustflags = "-Clink-arg=-Wl,-Bsymbolic-functions"
+
+[package.metadata.capi.install.data]
+asset = [{ from = "assets/60_volt.json", to = "glvnd/egl_vendor.d" }]
 
 [lib]
 crate-type = ["rlib", "cdylib"]
 
 [features]
-default = ["std", "nvidia"]
-alloc = ["volt-core/alloc", "volt-shader/alloc", "volt-gpu/alloc"]
-std = ["alloc", "volt-core/std", "volt-shader/std", "volt-gpu/std"]
-nvidia = ["dep:volt-nv-umd"]
+default = ["std", "intel"]
+alloc = ["volt-shader/alloc"]
+std = ["alloc", "volt-shader/std"]
+intel = ["std", "dep:volt-intel-gen9"]
+capi = ["intel"]
 
 [dependencies]
-volt-core = { workspace = true }
 volt-shader = { workspace = true }
-volt-gpu = { workspace = true }
-volt-nv-umd = { workspace = true, optional = true }
+
+[target.'cfg(all(target_os = "linux", any(target_arch = "x86", target_arch = "x86_64")))'.dependencies]
+volt-intel-gen9 = { workspace = true, optional = true }
 
 [lints]
 workspace = true

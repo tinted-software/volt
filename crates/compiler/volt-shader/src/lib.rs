@@ -1,6 +1,12 @@
-//! `#![no_std]` zero-copy shader compiler frontend (SPIR-V -> `volt-ir` -> NVIDIA SASS).
+//! `#![no_std]` shader frontends for SPIR-V and GLSL.
 
 #![no_std]
+
+#[cfg(feature = "alloc")]
+extern crate alloc;
+
+#[cfg(feature = "alloc")]
+pub mod glsl;
 
 use volt_core::{ByteView, Error, Result};
 

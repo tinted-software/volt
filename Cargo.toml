@@ -25,6 +25,7 @@ members = [
 
     # Layer 4: Multi-GPU driver stack (vendor-agnostic core + per-vendor backends)
     "crates/gpu/volt-gpu",
+    "crates/gpu/intel/volt-intel-gen9",
     "crates/gpu/nvidia/volt-nv-hw",
     "crates/gpu/nvidia/volt-nv-gsp",
     "crates/gpu/nvidia/volt-nv-kmd",
@@ -65,6 +66,7 @@ volt-emu = { path = "crates/emu/volt-emu", default-features = false }
 volt-emu-user = { path = "crates/emu/volt-emu-user", default-features = false }
 
 volt-gpu = { path = "crates/gpu/volt-gpu", default-features = false }
+volt-intel-gen9 = { path = "crates/gpu/intel/volt-intel-gen9", default-features = false }
 volt-nv-hw = { path = "crates/gpu/nvidia/volt-nv-hw", default-features = false }
 volt-nv-gsp = { path = "crates/gpu/nvidia/volt-nv-gsp", default-features = false }
 volt-nv-kmd = { path = "crates/gpu/nvidia/volt-nv-kmd", default-features = false }
