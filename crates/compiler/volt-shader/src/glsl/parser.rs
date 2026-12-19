@@ -1,8 +1,10 @@
 use alloc::{format, string::String, vec, vec::Vec};
 
+mod flow;
+
 use super::{
     Compiled, Diagnostic, Position, ShaderStage,
-    eu::{self, Binary, Node, Operand},
+    eu::{self, Binary, Compare, Node, Op, Operand},
     lex::{Kind, Lexer, Token},
 };
 
@@ -13,6 +15,13 @@ const XYZW: [usize; 4] = [0, 1, 2, 3];
 struct Components {
     lanes: [Option<Operand>; 4],
     width: usize,
+    boolean: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Type {
+    width: usize,
+    boolean: bool,
 }
 
 impl Components {
@@ -20,6 +29,7 @@ impl Components {
         Self {
             lanes: [None; 4],
             width,
+            boolean: false,
         }
     }
 
@@ -27,11 +37,36 @@ impl Components {
         Self {
             lanes: [Some(value), None, None, None],
             width: 1,
+            boolean: false,
+        }
+    }
+
+    fn typed(ty: Type) -> Self {
+        Self {
+            boolean: ty.boolean,
+            ..Self::empty(ty.width)
+        }
+    }
+
+    fn ty(self) -> Type {
+        Type {
+            width: self.width,
+            boolean: self.boolean,
+        }
+    }
+
+    fn boolean(value: Operand) -> Self {
+        Self {
+            boolean: true,
+            ..Self::scalar(value)
         }
     }
 
     fn select(self, selection: Selection) -> Self {
-        let mut result = Self::empty(selection.width);
+        let mut result = Self::typed(Type {
+            width: selection.width,
+            boolean: self.boolean,
+        });
         for (dest, source) in result.lanes.iter_mut().zip(selection.iter()) {
             #[allow(
                 clippy::indexing_slicing,
@@ -49,6 +84,14 @@ impl Components {
     )]
     fn read(self, index: usize, pos: Position) -> Result<Operand, Diagnostic> {
         read_lane(self.lanes[index], pos)
+    }
+
+    fn intersect(&mut self, other: Self) {
+        for (current, previous) in self.lanes.iter_mut().zip(other.lanes) {
+            if previous.is_none() {
+                *current = None;
+            }
+        }
     }
 
     fn initialized(self, pos: Position) -> Result<Self, Diagnostic> {
@@ -85,9 +128,9 @@ struct Expr {
 }
 
 impl Expr {
-    fn assign(self, width: usize) -> Result<Components, Diagnostic> {
+    fn assign(self, ty: Type) -> Result<Components, Diagnostic> {
         let components = self.value.components();
-        if components.width != width {
+        if components.ty() != ty {
             return Err(Diagnostic::at(
                 self.pos,
                 "assignment requires matching scalar or vector types",
@@ -109,6 +152,29 @@ struct Binding<'a> {
     name: &'a str,
     value: Components,
     storage: Storage,
+    slots: [Option<usize>; 4],
+}
+
+#[derive(Clone, Copy)]
+struct ReturnState {
+    active: usize,
+    value: Option<Components>,
+}
+
+struct TailLoop {
+    exit: usize,
+    bottom_test: bool,
+    breaks: Option<Vec<Components>>,
+    continues: Option<Vec<Components>>,
+}
+
+#[derive(Clone, Copy)]
+enum Infix {
+    Arithmetic(Binary),
+    Compare(Compare),
+    And,
+    Or,
+    Xor,
 }
 
 type LexState = (usize, Position);
@@ -126,8 +192,8 @@ struct Body<'a> {
 struct Function<'a> {
     name: &'a str,
     /// `None` for `void` functions.
-    result: Option<usize>,
-    parameters: Vec<(&'a str, usize)>,
+    result: Option<Type>,
+    parameters: Vec<(&'a str, Type)>,
     body: Body<'a>,
 }
 
@@ -138,16 +204,20 @@ struct Parser<'a> {
     variables: Vec<Binding<'a>>,
     attributes: [Option<&'a str>; 2],
     varying: Option<usize>,
+    varying_written: u8,
     nodes: Vec<Node>,
     functions: Vec<Function<'a>>,
     /// Names of functions being inlined, to reject recursion.
     active: Vec<&'a str>,
-    /// Result width of the function being inlined.
-    result: Option<usize>,
+    result: Option<Type>,
     return_value: Option<Components>,
     returned: bool,
-    /// Current brace depth of the function body being parsed.
-    depth: usize,
+    return_state: Option<ReturnState>,
+    returns: usize,
+    flow_depth: usize,
+    loops: Vec<Option<TailLoop>>,
+    globals: usize,
+    locals: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -195,15 +265,19 @@ impl Selection {
     }
 }
 
-fn width(token: Token<'_>) -> Option<usize> {
-    match token.kind {
-        // Integers are lowered as floats: Gen9 kernels here are float-only.
-        Kind::Ident("float" | "int") => Some(1),
-        Kind::Ident("vec2") => Some(2),
-        Kind::Ident("vec3") => Some(3),
-        Kind::Ident("vec4") => Some(4),
-        _ => None,
-    }
+fn ty(token: Token<'_>) -> Option<Type> {
+    let width = match token.kind {
+        // Runtime integers in this subset use the existing float representation.
+        Kind::Ident("float" | "int" | "bool") => 1,
+        Kind::Ident("vec2") => 2,
+        Kind::Ident("vec3") => 3,
+        Kind::Ident("vec4") => 4,
+        _ => return None,
+    };
+    Some(Type {
+        width,
+        boolean: token.is("bool"),
+    })
 }
 
 fn keyword(name: &str) -> bool {
@@ -259,7 +333,7 @@ impl<'a> Parser<'a> {
         self.variables
             .iter()
             .enumerate()
-            .rfind(|(_, binding)| binding.name == name)
+            .rfind(|(i, binding)| (*i < self.globals || *i >= self.locals) && binding.name == name)
             .ok_or_else(|| {
                 if name.starts_with("gl_") {
                     token.error(format!(
@@ -290,12 +364,14 @@ impl<'a> Parser<'a> {
         if attribute && self.stage != ShaderStage::Vertex {
             return Err(start.error("attributes are supported only in vertex shaders"));
         }
-        let ty = self.next()?;
-        let width = width(ty).ok_or_else(|| {
-            ty.error("expected a supported declaration type (float, vec2, vec3 or vec4)")
-        })?;
+        let token = self.next()?;
+        let ty = ty(token).ok_or_else(|| token.error("expected a supported declaration type"))?;
+        let width = ty.width;
         if varying && width != 4 {
-            return Err(ty.error("Gen9 shader varying must have type vec4"));
+            return Err(token.error("Gen9 shader varying must have type vec4"));
+        }
+        if attribute && ty.boolean {
+            return Err(token.error("Gen9 shader attributes must be numeric"));
         }
         loop {
             let token = self.next()?;
@@ -321,7 +397,7 @@ impl<'a> Parser<'a> {
                 return Err(token.error("only the main function is supported"));
             }
 
-            let mut value = Components::empty(width);
+            let mut value = Components::typed(ty);
             if self.eat("=")? {
                 if attribute || varying {
                     return Err(token.error("attributes and varyings cannot have initializers"));
@@ -333,7 +409,7 @@ impl<'a> Parser<'a> {
                         "this initializer must be a constant expression",
                     ));
                 }
-                value = init.assign(width)?;
+                value = init.assign(ty)?;
             } else if storage == Storage::Const {
                 return Err(token.error("a const declaration needs an initializer"));
             }
@@ -368,6 +444,7 @@ impl<'a> Parser<'a> {
                 name,
                 value,
                 storage,
+                slots: [None; 4],
             });
             if !self.eat(",")? {
                 self.expect(";")?;
@@ -377,20 +454,9 @@ impl<'a> Parser<'a> {
     }
 
     fn block(&mut self, depth: usize) -> Result<Token<'a>, Diagnostic> {
-        if depth == MAX_NESTING {
-            return Err(self.token.error("statement nesting limit exceeded"));
-        }
         self.expect("{")?;
         let scope = self.variables.len();
-        while !self.token.is("}") {
-            if self.returned {
-                // Statements after a return are unreachable; skip them to the
-                // end of this block, propagating through enclosing blocks.
-                self.skip_to_block_end()?;
-                break;
-            }
-            self.statement(depth, scope)?;
-        }
+        self.statements(depth, scope)?;
         self.variables.truncate(scope);
         self.next()
     }
@@ -398,16 +464,27 @@ impl<'a> Parser<'a> {
     /// Parses one statement. `scope` is the variable-table index at which the
     /// enclosing block began, so declarations inside it are removed on exit.
     fn statement(&mut self, depth: usize, scope: usize) -> Result<(), Diagnostic> {
+        if depth >= MAX_NESTING {
+            return Err(self.token.error("statement nesting limit exceeded"));
+        }
         if self.eat(";")? {
             return Ok(());
         }
         if self.token.is("return") {
             return self.return_statement();
         }
-        if self.token.is("{") {
-            return self.block(depth + 1).map(|_| ());
+        match self.token.kind {
+            Kind::Punct("{") => return self.block(depth + 1).map(|_| ()),
+            Kind::Ident("if") => return self.if_statement(depth),
+            Kind::Ident("for" | "while" | "do") => return self.loop_statement(depth),
+            Kind::Ident("break" | "continue") => return self.loop_jump(),
+            Kind::Punct("++" | "--") => {
+                self.assignment()?;
+                return self.expect(";").map(|_| ());
+            }
+            _ => (),
         }
-        if width(self.token).is_some()
+        if ty(self.token).is_some()
             || matches!(
                 self.token.kind,
                 Kind::Ident("const" | "attribute" | "varying")
@@ -428,7 +505,8 @@ impl<'a> Parser<'a> {
             // Only assignments can start with an identifier otherwise.
             self.lex.resume(saved);
             self.token = name_token;
-            return self.assignment();
+            self.assignment()?;
+            return self.expect(";").map(|_| ());
         }
         if matches!(self.token.kind, Kind::End) {
             return Err(self.token.error("expected `}` to end the block"));
@@ -459,20 +537,41 @@ impl<'a> Parser<'a> {
 
     fn return_statement(&mut self) -> Result<(), Diagnostic> {
         let token = self.next()?;
-        match self.result {
-            Some(width) => {
+        let value = match self.result {
+            Some(ty) => {
                 if self.token.is(";") {
                     return Err(token.error("a non-void function must return a value"));
                 }
-                let value = self.expression(1, 0)?.assign(width)?;
-                self.return_value = Some(value);
+                Some(self.expression(1, 0)?.assign(ty)?)
             }
             None if !self.token.is(";") => {
                 return Err(token.error("a void function cannot return a value"));
             }
-            None => self.return_value = None,
-        }
+            None => None,
+        };
         self.expect(";")?;
+        if let Some(state) = self
+            .return_state
+            .filter(|_| self.flow_depth != 0 || self.returns != 0)
+        {
+            if let (Some(target), Some(value)) = (state.value, value) {
+                for (dst, src) in target
+                    .lanes
+                    .into_iter()
+                    .flatten()
+                    .zip(value.lanes.into_iter().flatten())
+                {
+                    let Operand::Temp(id, false) = dst else {
+                        unreachable!("return components use mutable slots");
+                    };
+                    self.emit(Op::Store(id, src), token.pos);
+                }
+            }
+            self.emit(Op::Store(state.active, Operand::ZERO), token.pos);
+            self.returns += 1;
+        } else {
+            self.return_value = value;
+        }
         self.returned = true;
         Ok(())
     }
@@ -496,7 +595,7 @@ impl<'a> Parser<'a> {
         name_token: Token<'a>,
         name: &str,
         depth: usize,
-    ) -> Result<(Option<usize>, Option<Components>), Diagnostic> {
+    ) -> Result<(Option<Type>, Option<Components>), Diagnostic> {
         if depth == MAX_NESTING || self.active.len() == MAX_NESTING {
             return Err(name_token.error("function nesting limit exceeded"));
         }
@@ -531,14 +630,15 @@ impl<'a> Parser<'a> {
             )));
         }
         let scope = self.variables.len();
-        for ((parameter, width), (value, pos)) in function.parameters.iter().zip(&arguments) {
-            if value.width != *width {
+        for ((parameter, ty), (value, pos)) in function.parameters.iter().zip(&arguments) {
+            if value.ty() != *ty {
                 return Err(Diagnostic::at(*pos, "argument has the wrong type"));
             }
             self.variables.push(Binding {
                 name: parameter,
                 value: *value,
                 storage: Storage::Variable,
+                slots: [None; 4],
             });
         }
 
@@ -547,7 +647,11 @@ impl<'a> Parser<'a> {
         let outer_result = self.result;
         let outer_return = self.return_value.take();
         let outer_returned = core::mem::replace(&mut self.returned, false);
-        let outer_depth = core::mem::replace(&mut self.depth, 0);
+        let outer_flow = core::mem::take(&mut self.flow_depth);
+        let outer_loops = core::mem::take(&mut self.loops);
+        let outer_locals = core::mem::replace(&mut self.locals, scope);
+        let outer_state = self.return_state.take();
+        let outer_returns = core::mem::take(&mut self.returns);
         self.result = function.result;
         self.lex.resume(function.body.rest);
         self.token = function.body.first;
@@ -556,20 +660,12 @@ impl<'a> Parser<'a> {
         // The captured body starts after its `{`, so parse the statement list
         // directly: a local `return` only exits this function, and locals must
         // not leak into the caller's scope.
-        let mut parsed = Ok(());
-        while !self.token.is("}") && !self.returned {
-            parsed = self.statement(0, scope);
-            if parsed.is_err() {
-                break;
-            }
-        }
-        if parsed.is_ok() {
-            parsed = self.skip_to_block_end();
-            if parsed.is_ok() {
-                parsed = self.next().map(|_| ());
-            }
-        }
-        let produced = self.return_value.take();
+        let parsed = self.statements(0, scope);
+        let produced = if self.returned && self.returns != 0 {
+            self.return_state.and_then(|state| state.value)
+        } else {
+            self.return_value.take()
+        };
 
         self.active.pop();
         self.variables.truncate(scope);
@@ -578,15 +674,18 @@ impl<'a> Parser<'a> {
         self.result = outer_result;
         self.return_value = outer_return;
         self.returned = outer_returned;
-        self.depth = outer_depth;
+        self.flow_depth = outer_flow;
+        self.loops = outer_loops;
+        self.locals = outer_locals;
+        self.return_state = outer_state;
+        self.returns = outer_returns;
         parsed?;
         match function.result {
-            Some(width) => {
+            Some(ty) => {
                 let produced = produced.ok_or_else(|| {
                     name_token.error(format!("`{name}` may complete without returning a value"))
                 })?;
-                debug_assert_eq!(produced.width, width);
-                Ok((Some(width), Some(produced)))
+                Ok((Some(ty), Some(produced)))
             }
             None => Ok((None, None)),
         }
@@ -596,7 +695,7 @@ impl<'a> Parser<'a> {
     fn main_parameters(
         &mut self,
         name_token: Token<'a>,
-        result: Option<usize>,
+        result: Option<Type>,
     ) -> Result<(), Diagnostic> {
         if result.is_some() {
             return Err(name_token.error("main must return void"));
@@ -610,7 +709,7 @@ impl<'a> Parser<'a> {
     /// Parses a user function definition (or prototype) after its name.
     fn function(
         &mut self,
-        result: Option<usize>,
+        result: Option<Type>,
         name_token: Token<'a>,
         name: &'a str,
     ) -> Result<(), Diagnostic> {
@@ -627,10 +726,9 @@ impl<'a> Parser<'a> {
                 }
                 // `in` is the default parameter qualifier.
                 self.eat("in")?;
-                let ty = self.next()?;
-                let width = width(ty).ok_or_else(|| {
-                    ty.error("expected a supported parameter type (float, vec2, vec3 or vec4)")
-                })?;
+                let token = self.next()?;
+                let ty =
+                    ty(token).ok_or_else(|| token.error("expected a supported parameter type"))?;
                 let token = self.next()?;
                 let Kind::Ident(parameter) = token.kind else {
                     return Err(token.error("expected a parameter name"));
@@ -641,7 +739,7 @@ impl<'a> Parser<'a> {
                 {
                     return Err(token.error(format!("duplicate parameter `{parameter}`")));
                 }
-                parameters.push((parameter, width));
+                parameters.push((parameter, ty));
                 if !self.eat(",")? {
                     break;
                 }
@@ -682,6 +780,11 @@ impl<'a> Parser<'a> {
     }
 
     fn assignment(&mut self) -> Result<(), Diagnostic> {
+        let prefix = if self.token.is("++") || self.token.is("--") {
+            Some(self.next()?)
+        } else {
+            None
+        };
         let name_token = self.next()?;
         let Kind::Ident(name) = name_token.kind else {
             return Err(name_token.error("expected an assignment destination"));
@@ -696,6 +799,7 @@ impl<'a> Parser<'a> {
             return Err(name_token.error(format!("cannot write to read-only variable `{name}`")));
         }
         let before = binding.value;
+        let slots = binding.slots;
         let mut selection = Selection::whole(before.width);
         while self.eat(".")? {
             let swizzle = self.next()?;
@@ -716,38 +820,61 @@ impl<'a> Parser<'a> {
             }
             selection = next;
         }
-        let op = self.next()?;
-        let binary = match op.kind {
-            Kind::Punct("=") => None,
-            Kind::Punct("+=") => Some(Binary::Add),
-            Kind::Punct("-=") => Some(Binary::Sub),
-            Kind::Punct("*=") => Some(Binary::Mul),
-            Kind::Punct("/=") => Some(Binary::Div),
+        let op = if let Some(prefix) = prefix {
+            prefix
+        } else {
+            self.next()?
+        };
+        let (binary, unit) = match op.kind {
+            Kind::Punct("=") => (None, false),
+            Kind::Punct("+=") => (Some(Binary::Add), false),
+            Kind::Punct("-=") => (Some(Binary::Sub), false),
+            Kind::Punct("*=") => (Some(Binary::Mul), false),
+            Kind::Punct("/=") => (Some(Binary::Div), false),
+            Kind::Punct("++") => (Some(Binary::Add), true),
+            Kind::Punct("--") => (Some(Binary::Sub), true),
             _ => return Err(op.error("expected an assignment operator")),
         };
-        let mut rhs = self.expression(1, 0)?;
-        if let Some(binary) = binary {
-            let lhs = Expr {
+        let lhs = binary.map(|_| {
+            let before = self.snapshot(before, slots, name_token.pos);
+            Expr {
                 value: Value::Float(before.select(selection)),
                 constant: false,
                 pos: name_token.pos,
-            };
+            }
+        });
+        let mut rhs = if unit {
+            Expr {
+                value: Value::Int(1),
+                constant: true,
+                pos: op.pos,
+            }
+        } else {
+            self.expression(1, 0)?
+        };
+        if let (Some(binary), Some(lhs)) = (binary, lhs) {
             rhs = self.binary(op, binary, lhs, rhs)?;
         }
-        let value = rhs.assign(selection.width)?;
-        self.expect(";")?;
+        let value = rhs.assign(Type {
+            width: selection.width,
+            boolean: before.boolean,
+        })?;
+        // The RHS may call a helper that pins globals. Use the current slots.
         #[allow(
             clippy::indexing_slicing,
-            reason = "expression parsing does not change the binding table"
+            reason = "binding and swizzle indices were resolved above"
         )]
-        let lanes = &mut self.variables[index].value.lanes;
-        for (dest, source) in selection.iter().zip(value.lanes) {
-            #[allow(
-                clippy::indexing_slicing,
-                reason = "the assignment swizzle is bounded by the destination width"
-            )]
-            let lane = &mut lanes[dest];
-            *lane = source;
+        for (dest, source) in selection.iter().zip(value.lanes.into_iter().flatten()) {
+            let source = if let Some(id) = self.variables[index].slots[dest] {
+                self.emit(Op::Store(id, source), op.pos);
+                Operand::Temp(id, false)
+            } else {
+                source
+            };
+            self.variables[index].value.lanes[dest] = Some(source);
+            if self.varying == Some(index) {
+                self.varying_written |= 1 << dest;
+            }
         }
         Ok(())
     }
@@ -756,18 +883,43 @@ impl<'a> Parser<'a> {
         let mut lhs = self.unary(depth)?;
         loop {
             let (p, op) = match self.token.kind {
-                Kind::Punct("+") => (1, Binary::Add),
-                Kind::Punct("-") => (1, Binary::Sub),
-                Kind::Punct("*") => (2, Binary::Mul),
-                Kind::Punct("/") => (2, Binary::Div),
+                Kind::Punct("||") => (1, Infix::Or),
+                Kind::Punct("^^") => (2, Infix::Xor),
+                Kind::Punct("&&") => (3, Infix::And),
+                Kind::Punct("==") => (4, Infix::Compare(Compare::Eq)),
+                Kind::Punct("!=") => (4, Infix::Compare(Compare::Ne)),
+                Kind::Punct("<") => (5, Infix::Compare(Compare::Lt)),
+                Kind::Punct("<=") => (5, Infix::Compare(Compare::Le)),
+                Kind::Punct(">") => (5, Infix::Compare(Compare::Gt)),
+                Kind::Punct(">=") => (5, Infix::Compare(Compare::Ge)),
+                Kind::Punct("+") => (6, Infix::Arithmetic(Binary::Add)),
+                Kind::Punct("-") => (6, Infix::Arithmetic(Binary::Sub)),
+                Kind::Punct("*") => (7, Infix::Arithmetic(Binary::Mul)),
+                Kind::Punct("/") => (7, Infix::Arithmetic(Binary::Div)),
                 _ => return Ok(lhs),
             };
             if p < precedence {
                 return Ok(lhs);
             }
             let token = self.next()?;
-            let rhs = self.expression(p + 1, depth)?;
-            lhs = self.binary(token, op, lhs, rhs)?;
+            lhs = match op {
+                Infix::And | Infix::Or => self.short_circuit(token, op, lhs, p + 1, depth)?,
+                Infix::Arithmetic(op) => {
+                    let rhs = self.expression(p + 1, depth)?;
+                    self.binary(token, op, lhs, rhs)?
+                }
+                Infix::Compare(op) => {
+                    let rhs = self.expression(p + 1, depth)?;
+                    self.comparison(token, op, lhs, rhs)?
+                }
+                Infix::Xor => {
+                    let rhs = self.expression(p + 1, depth)?;
+                    let constant = lhs.constant && rhs.constant;
+                    let left = Self::boolean_operand(lhs)?;
+                    let right = Self::boolean_operand(rhs)?;
+                    self.compare(token, Compare::Ne, left, right, constant)
+                }
+            };
         }
     }
 
@@ -775,9 +927,19 @@ impl<'a> Parser<'a> {
         if depth == MAX_NESTING {
             return Err(self.token.error("expression nesting limit exceeded"));
         }
+        if self.token.is("!") {
+            let token = self.next()?;
+            let expr = self.unary(depth + 1)?;
+            let constant = expr.constant;
+            let value = Self::boolean_operand(expr)?;
+            return Ok(self.compare(token, Compare::Eq, value, Operand::ZERO, constant));
+        }
         if self.token.is("-") || self.token.is("+") {
             let op = self.next()?;
             let mut expr = self.unary(depth + 1)?;
+            if expr.value.components().boolean {
+                return Err(op.error("unary arithmetic requires a numeric operand"));
+            }
             if op.is("-") {
                 match &mut expr.value {
                     Value::Int(value) => *value = value.wrapping_neg(),
@@ -820,10 +982,17 @@ impl<'a> Parser<'a> {
                     .ok_or_else(|| token.error("invalid or out-of-range floating-point literal"))?;
                 Value::Float(Components::scalar(Operand::float(value)))
             }
+            Kind::Ident("true" | "false") => {
+                Value::Float(Components::boolean(Operand::float(if token.is("true") {
+                    1.0
+                } else {
+                    0.0
+                })))
+            }
             Kind::Ident(name) => {
                 if self.eat("(")? {
-                    if let Some(width) = width(token) {
-                        return self.constructor(token, width, depth + 1);
+                    if let Some(ty) = ty(token) {
+                        return self.constructor(token, ty, depth + 1);
                     }
                     let (_width, value) = self.invoke(token, name, depth + 1)?;
                     let Some(value) = value else {
@@ -839,9 +1008,11 @@ impl<'a> Parser<'a> {
                     return Err(token.error(format!("unsupported expression `{name}`")));
                 }
                 let (_, binding) = self.binding(token, name)?;
+                let constant = binding.storage == Storage::Const;
+                let value = self.snapshot(binding.value, binding.slots, token.pos);
                 return Ok(Expr {
-                    value: Value::Float(binding.value),
-                    constant: binding.storage == Storage::Const,
+                    value: Value::Float(value),
+                    constant,
                     pos: token.pos,
                 });
             }
@@ -857,10 +1028,11 @@ impl<'a> Parser<'a> {
     fn constructor(
         &mut self,
         token: Token<'a>,
-        width: usize,
+        ty: Type,
         depth: usize,
     ) -> Result<Expr, Diagnostic> {
-        let mut result = Components::empty(width);
+        let width = ty.width;
+        let mut result = Components::typed(ty);
         let mut constant = true;
         let mut written = 0;
         if self.token.is(")") {
@@ -895,10 +1067,137 @@ impl<'a> Parser<'a> {
         if written != width {
             return Err(token.error("too few components for this constructor"));
         }
+        let value = if ty.boolean {
+            return Ok(self.compare(
+                token,
+                Compare::Ne,
+                result.read(0, token.pos)?,
+                Operand::ZERO,
+                constant,
+            ));
+        } else {
+            Value::Float(result)
+        };
         Ok(Expr {
-            value: Value::Float(result),
+            value,
             constant,
             pos: token.pos,
+        })
+    }
+
+    fn comparison(
+        &mut self,
+        token: Token<'a>,
+        op: Compare,
+        lhs: Expr,
+        rhs: Expr,
+    ) -> Result<Expr, Diagnostic> {
+        let (left, right) = (lhs.value.components(), rhs.value.components());
+        if left.width != 1
+            || right.width != 1
+            || left.boolean != right.boolean
+            || (left.boolean && !matches!(op, Compare::Eq | Compare::Ne))
+        {
+            return Err(token.error("comparison needs matching scalar operands"));
+        }
+        if let (Value::Int(a), Value::Int(b)) = (lhs.value, rhs.value) {
+            let value = match op {
+                Compare::Eq => a == b,
+                Compare::Ne => a != b,
+                Compare::Lt => a < b,
+                Compare::Le => a <= b,
+                Compare::Gt => a > b,
+                Compare::Ge => a >= b,
+            };
+            return Ok(Expr {
+                value: Value::Float(Components::boolean(Operand::float(if value {
+                    1.0
+                } else {
+                    0.0
+                }))),
+                constant: true,
+                pos: token.pos,
+            });
+        }
+        Ok(self.compare(
+            token,
+            op,
+            left.read(0, lhs.pos)?,
+            right.read(0, rhs.pos)?,
+            lhs.constant && rhs.constant,
+        ))
+    }
+
+    #[allow(clippy::float_cmp, reason = "GLSL comparison uses exact IEEE equality")]
+    fn compare(
+        &mut self,
+        token: Token<'a>,
+        op: Compare,
+        left: Operand,
+        right: Operand,
+        constant: bool,
+    ) -> Expr {
+        let value = if let (Operand::Immediate(a), Operand::Immediate(b)) = (left, right) {
+            let (a, b) = (f32::from_bits(a), f32::from_bits(b));
+            let truth = match op {
+                Compare::Eq => a == b,
+                Compare::Ne => a != b,
+                Compare::Lt => a < b,
+                Compare::Le => a <= b,
+                Compare::Gt => a > b,
+                Compare::Ge => a >= b,
+            };
+            Operand::float(if truth { 1.0 } else { 0.0 })
+        } else {
+            Operand::Temp(self.emit(Op::Compare(op, left, right), token.pos), false)
+        };
+        Expr {
+            value: Value::Float(Components::boolean(value)),
+            constant,
+            pos: token.pos,
+        }
+    }
+
+    fn short_circuit(
+        &mut self,
+        token: Token<'a>,
+        op: Infix,
+        lhs: Expr,
+        precedence: u8,
+        depth: usize,
+    ) -> Result<Expr, Diagnostic> {
+        let pos = token.pos;
+        let lhs_constant = lhs.constant;
+        let left = Self::boolean_operand(lhs)?;
+        let invert = matches!(op, Infix::Or);
+        let rhs_start = self.nodes.len();
+        let incoming = self.values();
+        self.pin_bindings(pos);
+        let result = self.emit(Op::Slot(left), pos);
+        self.emit(Op::If(left, invert), pos);
+        let rhs = self.expression(precedence, depth)?;
+        let constant = lhs_constant && rhs.constant;
+        let right = Self::boolean_operand(rhs)?;
+        let operand = if let (Operand::Immediate(left), Operand::Immediate(right)) = (left, right)
+            && constant
+        {
+            // Restore SSA bindings as well as their values: the constant RHS
+            // cannot touch a variable, but entering its region pinned them.
+            self.unpin_since(rhs_start, &incoming);
+            let lhs = left != 0;
+            let rhs = right != 0;
+            let truth = if invert { lhs || rhs } else { lhs && rhs };
+            Operand::float(if truth { 1.0 } else { 0.0 })
+        } else {
+            self.emit(Op::Store(result, right), pos);
+            self.emit(Op::EndIf, pos);
+            self.intersect_values(&incoming);
+            Operand::Temp(result, false)
+        };
+        Ok(Expr {
+            value: Value::Float(Components::boolean(operand)),
+            constant,
+            pos,
         })
     }
 
@@ -922,6 +1221,9 @@ impl<'a> Parser<'a> {
         } else {
             let a = lhs.value.components();
             let b = rhs.value.components();
+            if a.boolean || b.boolean {
+                return Err(token.error("arithmetic requires numeric operands"));
+            }
             if a.width != b.width && a.width != 1 && b.width != 1 {
                 return Err(
                     token.error("arithmetic needs vectors of the same width or a scalar operand")
@@ -946,16 +1248,7 @@ impl<'a> Parser<'a> {
                         };
                         Operand::float(folded)
                     }
-                    _ => {
-                        let id = self.nodes.len();
-                        self.nodes.push(Node {
-                            op,
-                            lhs: left,
-                            rhs: right,
-                            pos: token.pos,
-                        });
-                        Operand::Temp(id, false)
-                    }
+                    _ => Operand::Temp(self.emit(Op::Binary(op, left, right), token.pos), false),
                 };
                 *lane = Some(value);
             }
@@ -967,6 +1260,16 @@ impl<'a> Parser<'a> {
             pos: token.pos,
         })
     }
+}
+
+fn binding_outputs(binding: &Binding<'_>, mask: u8) -> [Option<Operand>; 4] {
+    let mut values = binding.value.lanes;
+    for (channel, (value, slot)) in values.iter_mut().zip(binding.slots).enumerate() {
+        if mask & (1 << channel) != 0 {
+            *value = slot.map(|id| Operand::Temp(id, false)).or(*value);
+        }
+    }
+    values
 }
 
 pub(super) fn compile(stage: ShaderStage, src: &str) -> Result<Compiled, Diagnostic> {
@@ -986,22 +1289,29 @@ pub(super) fn compile(stage: ShaderStage, src: &str) -> Result<Compiled, Diagnos
             name: output_name,
             value: Components::empty(4),
             storage: Storage::Variable,
+            slots: [None; 4],
         }],
         attributes: [None; 2],
         varying: None,
+        varying_written: 0,
         nodes: Vec::new(),
         functions: Vec::new(),
         active: Vec::new(),
         result: None,
         return_value: None,
         returned: false,
-        depth: 0,
+        return_state: None,
+        returns: 0,
+        flow_depth: 0,
+        loops: Vec::new(),
+        globals: 1,
+        locals: 1,
     };
     let mut end_main = None;
     while !matches!(p.token.kind, Kind::End) {
-        let ty = p.token;
-        let result = width(ty);
-        if ty.is("void") || result.is_some() {
+        let type_token = p.token;
+        let result = ty(type_token);
+        if type_token.is("void") || result.is_some() {
             // State just after the type, restored if this is a declaration.
             let saved = p.lex.state();
             p.next()?;
@@ -1015,6 +1325,8 @@ pub(super) fn compile(stage: ShaderStage, src: &str) -> Result<Compiled, Diagnos
                         return Err(name_token.error("duplicate definition of main"));
                     }
                     p.main_parameters(name_token, result)?;
+                    p.globals = p.variables.len();
+                    p.locals = p.globals;
                     end_main = Some(p.block(0)?);
                 } else {
                     p.function(result, name_token, name)?;
@@ -1022,7 +1334,7 @@ pub(super) fn compile(stage: ShaderStage, src: &str) -> Result<Compiled, Diagnos
             } else {
                 // A global variable declaration such as `int x = 1;`.
                 p.lex.resume(saved);
-                p.token = ty;
+                p.token = type_token;
                 p.declaration(None)?;
             }
         } else if matches!(p.token.kind, Kind::Ident("attribute" | "varying" | "const")) {
@@ -1037,7 +1349,7 @@ pub(super) fn compile(stage: ShaderStage, src: &str) -> Result<Compiled, Diagnos
     let output = p
         .variables
         .first()
-        .map(|binding| binding.value.lanes)
+        .map(|binding| binding_outputs(binding, 0xf))
         .unwrap_or([None; 4]);
     let [x, y, z, w] = output.map(|lane| lane.unwrap_or(Operand::ZERO));
     #[allow(
@@ -1047,7 +1359,9 @@ pub(super) fn compile(stage: ShaderStage, src: &str) -> Result<Compiled, Diagnos
     let varying = p.varying.map(|i| &p.variables[i]);
     let vertex_varying = varying
         .filter(|_| stage == ShaderStage::Vertex)
-        .map_or([None; 4], |binding| binding.value.lanes);
+        .map_or([None; 4], |binding| {
+            binding_outputs(binding, p.varying_written)
+        });
     let kernel = eu::lower(stage, &p.nodes, [x, y, z, w], vertex_varying)?;
     #[allow(
         clippy::indexing_slicing,

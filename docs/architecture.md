@@ -40,7 +40,8 @@ Bind `EGL_OPENGL_API` and choose `EGL_PBUFFER_BIT` and `EGL_OPENGL_BIT` for a
 linear RGBA8 pbuffer. The driver submits clear and draw batches directly to i915.
 
 The programmable path compiles a GLSL 1.20 subset to Gen9 SIMD8 vertex and
-fragment kernels. It supports triangle lists with up to two client vertex
+fragment kernels, including scalar Boolean expressions, `if`/`else`, `for`,
+`while` and `do`/`while`. It supports triangle lists with up to two client vertex
 attributes and one interpolated `vec4` varying. It is not an OpenGL conformance
 implementation: window surfaces, GLX, textures, depth/stencil, and multisampling
 are not supported by this path.

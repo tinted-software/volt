@@ -1,4 +1,4 @@
-//! Straight-line GLSL 1.20 vertex and fragment shaders for the Intel Gen9 SIMD8 pipeline.
+//! GLSL 1.20 vertex and fragment shaders for the Intel Gen9 SIMD8 pipeline.
 
 mod eu;
 mod lex;
@@ -93,8 +93,9 @@ impl Program {
 /// Compiles a vertex or fragment shader using the supported GLSL 1.20 subset.
 ///
 /// The Gen9 payload supports up to two floating-point scalar/vector attributes
-/// and one `vec4` varying. `main` supports straight-line declarations,
-/// assignments, constructors, swizzles and floating-point arithmetic.
+/// and one `vec4` varying. Supports scalar Boolean expressions, `if`/`else`,
+/// `for`, `while` and `do`/`while`, including `break`, `continue`, and early
+/// returns from inlined functions. Runtime `int` values use float arithmetic.
 pub fn compile(stage: ShaderStage, src: &str) -> Result<Shader, Diagnostic> {
     if !matches!(stage, ShaderStage::Vertex | ShaderStage::Fragment) {
         return Err(Diagnostic::new(
@@ -318,8 +319,14 @@ mod tests {
             float twice(float x) { float y = scale(x); return y + 0.5; }
             void main() { gl_FragColor = vec4(twice(0.25)); }",
         );
-        // The call result must reach the render target through inlined code.
-        assert!(!fs.0.words.is_empty());
+        // Both calls fold to 1.0, which reaches all four render target channels.
+        let [r, g, b, a, _] = instructions(&fs.0.words) else {
+            panic!("expected four constant payload writes and EOT");
+        };
+        for (channel, mov) in [r, g, b, a].into_iter().enumerate() {
+            assert_eq!(dst(mov), 112 + channel as u32);
+            assert_eq!(mov[3], 1.0f32.to_bits());
+        }
         Ok(())
     }
 
@@ -348,6 +355,86 @@ mod tests {
             "float f() { return; } void main() { gl_FragColor = vec4(f()); }",
         ));
         assert!(no_value.contains("must return a value"), "{no_value}");
+    }
+
+    #[test]
+    fn gen9_control_targets_use_byte_offsets_and_reconverge() {
+        let fs = shader(
+            ShaderStage::Fragment,
+            "varying vec4 c;
+            void main() {
+                float x = c.x;
+                int i = 0;
+                while (i < 4) {
+                    ++i;
+                    if (x > 0.5) { x -= 0.25; continue; }
+                    else { x += 0.125; }
+                    if (x > 0.75) break;
+                }
+                gl_FragColor = vec4(x);
+            }",
+        );
+        let code = instructions(&fs.0.words);
+        let opcode = |inst: &[u32; 4]| inst[0] & 0x7f;
+        let target = |i: usize, delta: u32| -> usize {
+            let bytes = delta.cast_signed();
+            assert_eq!(bytes % 16, 0);
+            let Some(target) = i.checked_add_signed((bytes / 16) as isize) else {
+                panic!("branch before code");
+            };
+            target
+        };
+        let Some((loop_end, backedge)) =
+            code.iter().enumerate().find(|(_, inst)| opcode(inst) == 39)
+        else {
+            panic!("missing WHILE");
+        };
+        let loop_head = target(loop_end, backedge[3]);
+        assert!(loop_head < loop_end);
+        let Some((skip, cont)) = code.iter().enumerate().find(|(_, inst)| opcode(inst) == 41)
+        else {
+            panic!("missing CONTINUE");
+        };
+        let Some((else_at, otherwise)) =
+            code.iter().enumerate().find(|(_, inst)| opcode(inst) == 36)
+        else {
+            panic!("missing ELSE");
+        };
+        assert!(loop_head < skip && skip < else_at && else_at < loop_end);
+        assert_eq!(target(skip, cont[2]), loop_end);
+        assert_eq!(target(skip, cont[3]), else_at);
+        assert_ne!(otherwise[0] & (1 << 28), 0);
+        let join = target(else_at, otherwise[3]);
+        let reconverge = target(else_at, otherwise[2]);
+        assert_eq!(join + 1, reconverge);
+        assert_eq!(code.get(join).map(opcode), Some(126));
+        assert_eq!(code.get(reconverge).map(opcode), Some(37));
+    }
+
+    #[test]
+    fn control_flow_scope_and_initialization_diagnostics() {
+        let cases = [
+            ("void main() { break; }", "enclosing loop"),
+            ("void main() { continue; }", "enclosing loop"),
+            ("void main() { if (1.0) {} }", "scalar bool"),
+            (
+                "void main() { for (int i = 0; i < 2; i++) {} gl_FragColor = vec4(i); }",
+                "undefined variable",
+            ),
+            (
+                "varying vec4 c; void main() { float x; if (c.x > 0.0) x = 1.0; gl_FragColor = vec4(x); }",
+                "uninitialized",
+            ),
+            (
+                "void helper() { break; }
+                void main() { while (false) { helper(); } }",
+                "enclosing loop",
+            ),
+        ];
+        for (source, expected) in cases {
+            let diagnostic = error(compile(ShaderStage::Fragment, source));
+            assert!(diagnostic.contains(expected), "{source}: {diagnostic}");
+        }
     }
 
     #[test]
