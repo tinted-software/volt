@@ -104,7 +104,18 @@ const BUFFER_DESTROYED: EglInt = 0x3095;
 const RGB_BUFFER: EglInt = 0x308e;
 const LUMINANCE_BUFFER: EglInt = 0x308f;
 const CONTEXT_CLIENT_TYPE: EglInt = 0x3097;
-const CONTEXT_CLIENT_VERSION: EglInt = 0x3098;
+const CONTEXT_MAJOR_VERSION: EglInt = 0x3098;
+const CONTEXT_CLIENT_VERSION: EglInt = CONTEXT_MAJOR_VERSION;
+const CONTEXT_MINOR_VERSION: EglInt = 0x30fb;
+const CONTEXT_FLAGS: EglInt = 0x30fc;
+const CONTEXT_OPENGL_PROFILE_MASK: EglInt = 0x30fd;
+const CONTEXT_OPENGL_RESET_NOTIFICATION_STRATEGY: EglInt = 0x31bd;
+const CONTEXT_OPENGL_FORWARD_COMPATIBLE_BIT: EglInt = 0x0002;
+const CONTEXT_OPENGL_ROBUST_ACCESS_BIT: EglInt = 0x0004;
+const CONTEXT_OPENGL_CORE_PROFILE_BIT: EglInt = 0x0001;
+const CONTEXT_OPENGL_COMPATIBILITY_PROFILE_BIT: EglInt = 0x0002;
+const NO_RESET_NOTIFICATION: EglInt = 0x3038;
+const LOSE_CONTEXT_ON_RESET: EglInt = 0x31bf;
 const MULTISAMPLE_RESOLVE: EglInt = 0x3099;
 const MULTISAMPLE_RESOLVE_DEFAULT: EglInt = 0x309a;
 const MULTISAMPLE_RESOLVE_BOX: EglInt = 0x309b;
@@ -378,7 +389,7 @@ pub(super) fn query_string(dpy: Handle, name: EglInt) -> *const c_char {
     match name {
         VENDOR => c"Volt".as_ptr(),
         VERSION => c"1.4 Volt".as_ptr(),
-        EXTENSIONS => c"".as_ptr(),
+        EXTENSIONS => c"EGL_KHR_create_context".as_ptr(),
         CLIENT_APIS => c"OpenGL".as_ptr(),
         _ => fail(BAD_PARAMETER, null()),
     }
@@ -596,10 +607,10 @@ pub(super) unsafe fn create_context(
         };
         return fail(error, null_mut());
     }
-    // OpenGL context creation in EGL 1.4 has no attributes without KHR_create_context.
-    if unsafe { Attributes::new(attributes) }.next().is_some() {
-        return fail(BAD_ATTRIBUTE, null_mut());
-    }
+    egl_try!(
+        context_matches(unsafe { Attributes::new(attributes) }),
+        null_mut()
+    );
     let id = egl_try!(display.mint_handle(), null_mut());
     display
         .contexts
@@ -614,6 +625,41 @@ pub extern "C" fn eglDestroyContext(dpy: Handle, context: Handle) -> EglBoolean 
         return fail(BAD_CONTEXT, FALSE);
     }
     TRUE
+}
+
+/// Validates `EGL_KHR_create_context` attributes against the OpenGL implementation.
+///
+/// Volt exposes a desktop OpenGL 2.0 compatibility-profile subset. Requests for
+/// a newer version, a core profile, forward-compatible, or robust-access
+/// contexts therefore fail with `EGL_BAD_MATCH`, as that extension requires.
+fn context_matches(attributes: impl Iterator<Item = (EglInt, EglInt)>) -> Result<(), EglInt> {
+    let (mut major, mut minor) = (1, 0);
+    let (mut flags, mut profile, mut reset) = (0, 0, NO_RESET_NOTIFICATION);
+    for (attribute, value) in attributes {
+        match attribute {
+            CONTEXT_MAJOR_VERSION if value > 0 => major = value,
+            CONTEXT_MINOR_VERSION if value >= 0 => minor = value,
+            CONTEXT_FLAGS if value & !0x7 == 0 => flags = value,
+            CONTEXT_OPENGL_PROFILE_MASK if value & !0x3 == 0 => profile = value,
+            CONTEXT_OPENGL_RESET_NOTIFICATION_STRATEGY
+                if matches!(value, NO_RESET_NOTIFICATION | LOSE_CONTEXT_ON_RESET) =>
+            {
+                reset = value
+            }
+            _ => return Err(BAD_ATTRIBUTE),
+        }
+    }
+    if major > 2 || (major, minor) < (1, 0) {
+        return Err(BAD_MATCH);
+    }
+    if profile == CONTEXT_OPENGL_CORE_PROFILE_BIT
+        || profile == CONTEXT_OPENGL_CORE_PROFILE_BIT | CONTEXT_OPENGL_COMPATIBILITY_PROFILE_BIT
+        || flags & (CONTEXT_OPENGL_FORWARD_COMPATIBLE_BIT | CONTEXT_OPENGL_ROBUST_ACCESS_BIT) != 0
+        || reset == LOSE_CONTEXT_ON_RESET
+    {
+        return Err(BAD_MATCH);
+    }
+    Ok(())
 }
 
 /// `attributes` must be null or a readable, EGL_NONE-terminated attribute list.

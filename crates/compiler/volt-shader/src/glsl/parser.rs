@@ -225,29 +225,6 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn version(&mut self) -> Result<(), Diagnostic> {
-        if !self.token.is("#") {
-            return Ok(());
-        }
-        let directive = self.next()?;
-        if !self.token.is("version") || self.token.pos.line != directive.pos.line {
-            return Err(
-                directive.error("only the `#version 120` preprocessor directive is supported")
-            );
-        }
-        self.next()?;
-        if self.token.pos.line != directive.pos.line
-            || !matches!(self.token.kind, Kind::Integer("120"))
-        {
-            return Err(self.token.error("expected GLSL version 120"));
-        }
-        self.next()?;
-        if self.token.pos.line == directive.pos.line && !matches!(self.token.kind, Kind::End) {
-            return Err(self.token.error("unexpected token after `#version 120`"));
-        }
-        Ok(())
-    }
-
     fn binding(&self, token: Token<'a>, name: &str) -> Result<(usize, &Binding<'a>), Diagnostic> {
         self.variables
             .iter()
@@ -685,7 +662,8 @@ impl<'a> Parser<'a> {
 }
 
 pub(super) fn compile(stage: ShaderStage, src: &str) -> Result<Compiled, Diagnostic> {
-    let mut lex = Lexer::new(src);
+    let (src, _version) = super::pp::preprocess(src)?;
+    let mut lex = Lexer::new(&src);
     let initial = lex.next()?;
     let output_name = if stage == ShaderStage::Vertex {
         "gl_Position"
@@ -705,7 +683,6 @@ pub(super) fn compile(stage: ShaderStage, src: &str) -> Result<Compiled, Diagnos
         varying: None,
         nodes: Vec::new(),
     };
-    p.version()?;
     let mut end_main = None;
     while !matches!(p.token.kind, Kind::End) {
         if p.token.is("void") {
@@ -726,14 +703,15 @@ pub(super) fn compile(stage: ShaderStage, src: &str) -> Result<Compiled, Diagnos
             return Err(p.token.error("unsupported global declaration; expected an attribute, varying, variable or `void main()`"));
         }
     }
-    let end = end_main.ok_or_else(|| p.token.error("missing `void main()` definition"))?;
-    let Some([Some(x), Some(y), Some(z), Some(w)]) =
-        p.variables.first().map(|binding| binding.value.lanes)
-    else {
-        return Err(end.error(format!(
-            "shader must write all four components of `{output_name}`"
-        )));
-    };
+    end_main.ok_or_else(|| p.token.error("missing `void main()` definition"))?;
+    // Writing only some components is legal; unwritten ones are undefined.
+    // Supply zero for them so the kernel always has a source register.
+    let output = p
+        .variables
+        .first()
+        .map(|binding| binding.value.lanes)
+        .unwrap_or([None; 4]);
+    let [x, y, z, w] = output.map(|lane| lane.unwrap_or(Operand::ZERO));
     #[allow(
         clippy::indexing_slicing,
         reason = "varyings are global bindings and are never truncated"

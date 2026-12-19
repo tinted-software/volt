@@ -3,6 +3,7 @@
 mod eu;
 mod lex;
 mod parser;
+mod pp;
 
 use alloc::{format, string::String, sync::Arc, vec::Vec};
 use core::fmt;
@@ -330,10 +331,6 @@ mod tests {
             (
                 "void main(){gl_FragColor = vec4(1., 0.);}",
                 "too few components",
-            ),
-            (
-                "void main(){gl_FragColor.r = 1.0;}",
-                "must write all four components",
             ),
             (
                 "attribute vec4 color; void main(){gl_FragColor = color;}",
