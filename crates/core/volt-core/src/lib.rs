@@ -163,6 +163,11 @@ impl<'a> ByteView<'a> {
     }
 
     #[inline]
+    pub fn read_i8(&mut self) -> Result<i8> {
+        Ok(self.read_u8()? as i8)
+    }
+
+    #[inline]
     pub fn read_u16_le(&mut self) -> Result<u16> {
         let b: [u8; 2] = self
             .read_bytes(2)?
@@ -178,6 +183,11 @@ impl<'a> ByteView<'a> {
             .try_into()
             .map_err(|_| Error::UnexpectedEof)?;
         Ok(u32::from_le_bytes(b))
+    }
+
+    #[inline]
+    pub fn read_i32_le(&mut self) -> Result<i32> {
+        Ok(self.read_u32_le()? as i32)
     }
 
     #[inline]
@@ -234,7 +244,22 @@ impl<'a> ByteWriter<'a> {
     }
 
     #[inline]
+    pub fn write_u8(&mut self, val: u8) -> Result<()> {
+        self.write_bytes(&[val])
+    }
+
+    #[inline]
+    pub fn write_u16_le(&mut self, val: u16) -> Result<()> {
+        self.write_bytes(&val.to_le_bytes())
+    }
+
+    #[inline]
     pub fn write_u32_le(&mut self, val: u32) -> Result<()> {
+        self.write_bytes(&val.to_le_bytes())
+    }
+
+    #[inline]
+    pub fn write_i32_le(&mut self, val: i32) -> Result<()> {
         self.write_bytes(&val.to_le_bytes())
     }
 
