@@ -36,6 +36,16 @@ fn ident_start(byte: u8) -> bool {
 }
 
 impl<'a> Lexer<'a> {
+    /// Saves the read position so another region can be lexed and then resumed.
+    pub fn state(&self) -> (usize, Position) {
+        (self.offset, self.pos)
+    }
+
+    pub fn resume(&mut self, (offset, pos): (usize, Position)) {
+        self.offset = offset;
+        self.pos = pos;
+    }
+
     pub fn new(src: &'a str) -> Self {
         Self {
             src,

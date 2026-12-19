@@ -111,6 +111,26 @@ struct Binding<'a> {
     storage: Storage,
 }
 
+type LexState = (usize, Position);
+
+/// A user function body, captured as its first token plus the lexer state after it.
+#[derive(Clone, Copy)]
+struct Body<'a> {
+    first: Token<'a>,
+    rest: LexState,
+}
+
+/// A defined function. Bodies are inlined at each call site, so recursion is
+/// rejected rather than generating Gen9 CALL instructions and a stack.
+#[derive(Clone)]
+struct Function<'a> {
+    name: &'a str,
+    /// `None` for `void` functions.
+    result: Option<usize>,
+    parameters: Vec<(&'a str, usize)>,
+    body: Body<'a>,
+}
+
 struct Parser<'a> {
     lex: Lexer<'a>,
     token: Token<'a>,
@@ -119,6 +139,15 @@ struct Parser<'a> {
     attributes: [Option<&'a str>; 2],
     varying: Option<usize>,
     nodes: Vec<Node>,
+    functions: Vec<Function<'a>>,
+    /// Names of functions being inlined, to reject recursion.
+    active: Vec<&'a str>,
+    /// Result width of the function being inlined.
+    result: Option<usize>,
+    return_value: Option<Components>,
+    returned: bool,
+    /// Current brace depth of the function body being parsed.
+    depth: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -168,7 +197,8 @@ impl Selection {
 
 fn width(token: Token<'_>) -> Option<usize> {
     match token.kind {
-        Kind::Ident("float") => Some(1),
+        // Integers are lowered as floats: Gen9 kernels here are float-only.
+        Kind::Ident("float" | "int") => Some(1),
         Kind::Ident("vec2") => Some(2),
         Kind::Ident("vec3") => Some(3),
         Kind::Ident("vec4") => Some(4),
@@ -353,30 +383,302 @@ impl<'a> Parser<'a> {
         self.expect("{")?;
         let scope = self.variables.len();
         while !self.token.is("}") {
-            if self.eat(";")? {
-                continue;
+            if self.returned {
+                // Statements after a return are unreachable; skip them to the
+                // end of this block, propagating through enclosing blocks.
+                self.skip_to_block_end()?;
+                break;
             }
-            if self.token.is("{") {
-                self.block(depth + 1)?;
-            } else if width(self.token).is_some()
-                || matches!(
-                    self.token.kind,
-                    Kind::Ident("const" | "attribute" | "varying")
-                )
-            {
-                self.declaration(Some(scope))?;
-            } else if matches!(self.token.kind, Kind::Ident(name) if !keyword(name)) {
-                self.assignment()?;
-            } else if matches!(self.token.kind, Kind::End) {
-                return Err(self.token.error("expected `}` to end the block"));
-            } else {
-                return Err(self
-                    .token
-                    .error("unsupported statement; expected a declaration, assignment or block"));
-            }
+            self.statement(depth, scope)?;
         }
         self.variables.truncate(scope);
         self.next()
+    }
+
+    /// Parses one statement. `scope` is the variable-table index at which the
+    /// enclosing block began, so declarations inside it are removed on exit.
+    fn statement(&mut self, depth: usize, scope: usize) -> Result<(), Diagnostic> {
+        if self.eat(";")? {
+            return Ok(());
+        }
+        if self.token.is("return") {
+            return self.return_statement();
+        }
+        if self.token.is("{") {
+            return self.block(depth + 1).map(|_| ());
+        }
+        if width(self.token).is_some()
+            || matches!(
+                self.token.kind,
+                Kind::Ident("const" | "attribute" | "varying")
+            )
+        {
+            return self.declaration(Some(scope));
+        }
+        if matches!(self.token.kind, Kind::Ident(name) if !keyword(name)) {
+            let saved = self.lex.state();
+            let name_token = self.next()?;
+            if self.token.is("(") {
+                let Kind::Ident(name) = name_token.kind else {
+                    unreachable!("checked above")
+                };
+                self.call_statement(name_token, name)?;
+                return Ok(());
+            }
+            // Only assignments can start with an identifier otherwise.
+            self.lex.resume(saved);
+            self.token = name_token;
+            return self.assignment();
+        }
+        if matches!(self.token.kind, Kind::End) {
+            return Err(self.token.error("expected `}` to end the block"));
+        }
+        Err(self
+            .token
+            .error("unsupported statement; expected a declaration, assignment or block"))
+    }
+
+    fn skip_to_block_end(&mut self) -> Result<(), Diagnostic> {
+        let mut depth = 1usize;
+        while depth > 0 {
+            match self.token.kind {
+                Kind::Punct("{") => depth += 1,
+                Kind::Punct("}") => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                Kind::End => return Err(self.token.error("expected `}` to end the block")),
+                _ => {}
+            }
+            self.next()?;
+        }
+        Ok(())
+    }
+
+    fn return_statement(&mut self) -> Result<(), Diagnostic> {
+        let token = self.next()?;
+        match self.result {
+            Some(width) => {
+                if self.token.is(";") {
+                    return Err(token.error("a non-void function must return a value"));
+                }
+                let value = self.expression(1, 0)?.assign(width)?;
+                self.return_value = Some(value);
+            }
+            None if !self.token.is(";") => {
+                return Err(token.error("a void function cannot return a value"));
+            }
+            None => self.return_value = None,
+        }
+        self.expect(";")?;
+        self.returned = true;
+        Ok(())
+    }
+
+    /// Parses a call as a statement; the function must return `void`.
+    fn call_statement(&mut self, name_token: Token<'a>, name: &str) -> Result<(), Diagnostic> {
+        // `invoke` takes over after the opening parenthesis.
+        self.expect("(")?;
+        let (result, _) = self.invoke(name_token, name, 1)?;
+        if result.is_some() {
+            return Err(name_token.error(format!(
+                "result of `{name}` must be used; only void functions can be called as statements"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Parses arguments and inlines a call. Returns the result width and value.
+    fn invoke(
+        &mut self,
+        name_token: Token<'a>,
+        name: &str,
+        depth: usize,
+    ) -> Result<(Option<usize>, Option<Components>), Diagnostic> {
+        if depth == MAX_NESTING || self.active.len() == MAX_NESTING {
+            return Err(name_token.error("function nesting limit exceeded"));
+        }
+        let Some(function) = self
+            .functions
+            .iter()
+            .rev()
+            .find(|function| function.name == name)
+            .cloned()
+        else {
+            return Err(name_token.error(format!("unsupported function or constructor `{name}`")));
+        };
+        if self.active.contains(&function.name) {
+            return Err(name_token.error(format!("recursive call to `{name}` is unsupported")));
+        }
+        let mut arguments = Vec::new();
+        if !self.eat(")")? {
+            loop {
+                let argument = self.expression(1, depth)?;
+                let value = argument.value.components().initialized(argument.pos)?;
+                arguments.push((value, argument.pos));
+                if !self.eat(",")? {
+                    break;
+                }
+            }
+            self.expect(")")?;
+        }
+        if arguments.len() != function.parameters.len() {
+            return Err(name_token.error(format!(
+                "`{name}` expects {} arguments",
+                function.parameters.len()
+            )));
+        }
+        let scope = self.variables.len();
+        for ((parameter, width), (value, pos)) in function.parameters.iter().zip(&arguments) {
+            if value.width != *width {
+                return Err(Diagnostic::at(*pos, "argument has the wrong type"));
+            }
+            self.variables.push(Binding {
+                name: parameter,
+                value: *value,
+                storage: Storage::Variable,
+            });
+        }
+
+        let outer_token = self.token;
+        let outer_lex = self.lex.state();
+        let outer_result = self.result;
+        let outer_return = self.return_value.take();
+        let outer_returned = core::mem::replace(&mut self.returned, false);
+        let outer_depth = core::mem::replace(&mut self.depth, 0);
+        self.result = function.result;
+        self.lex.resume(function.body.rest);
+        self.token = function.body.first;
+        self.active.push(function.name);
+
+        // The captured body starts after its `{`, so parse the statement list
+        // directly: a local `return` only exits this function, and locals must
+        // not leak into the caller's scope.
+        let mut parsed = Ok(());
+        while !self.token.is("}") && !self.returned {
+            parsed = self.statement(0, scope);
+            if parsed.is_err() {
+                break;
+            }
+        }
+        if parsed.is_ok() {
+            parsed = self.skip_to_block_end();
+            if parsed.is_ok() {
+                parsed = self.next().map(|_| ());
+            }
+        }
+        let produced = self.return_value.take();
+
+        self.active.pop();
+        self.variables.truncate(scope);
+        self.token = outer_token;
+        self.lex.resume(outer_lex);
+        self.result = outer_result;
+        self.return_value = outer_return;
+        self.returned = outer_returned;
+        self.depth = outer_depth;
+        parsed?;
+        match function.result {
+            Some(width) => {
+                let produced = produced.ok_or_else(|| {
+                    name_token.error(format!("`{name}` may complete without returning a value"))
+                })?;
+                debug_assert_eq!(produced.width, width);
+                Ok((Some(width), Some(produced)))
+            }
+            None => Ok((None, None)),
+        }
+    }
+
+    /// Parses the parameter list of `main`, which must be empty or `(void)`.
+    fn main_parameters(
+        &mut self,
+        name_token: Token<'a>,
+        result: Option<usize>,
+    ) -> Result<(), Diagnostic> {
+        if result.is_some() {
+            return Err(name_token.error("main must return void"));
+        }
+        self.expect("(")?;
+        self.eat("void")?;
+        self.expect(")")?;
+        Ok(())
+    }
+
+    /// Parses a user function definition (or prototype) after its name.
+    fn function(
+        &mut self,
+        result: Option<usize>,
+        name_token: Token<'a>,
+        name: &'a str,
+    ) -> Result<(), Diagnostic> {
+        if self.functions.iter().any(|function| function.name == name) {
+            return Err(name_token.error(format!("duplicate definition of `{name}`")));
+        }
+        self.expect("(")?;
+        let mut parameters = Vec::new();
+        if !self.eat(")")? {
+            loop {
+                if self.token.is("void") {
+                    self.next()?;
+                    break;
+                }
+                // `in` is the default parameter qualifier.
+                self.eat("in")?;
+                let ty = self.next()?;
+                let width = width(ty).ok_or_else(|| {
+                    ty.error("expected a supported parameter type (float, vec2, vec3 or vec4)")
+                })?;
+                let token = self.next()?;
+                let Kind::Ident(parameter) = token.kind else {
+                    return Err(token.error("expected a parameter name"));
+                };
+                if parameters
+                    .iter()
+                    .any(|(existing, _)| *existing == parameter)
+                {
+                    return Err(token.error(format!("duplicate parameter `{parameter}`")));
+                }
+                parameters.push((parameter, width));
+                if !self.eat(",")? {
+                    break;
+                }
+            }
+            self.expect(")")?;
+        }
+        if self.eat(";")? {
+            // Prototypes add no code.
+            return Ok(());
+        }
+        let open = self.token;
+        if !open.is("{") {
+            return Err(open.error("expected `{` to begin the function body"));
+        }
+        self.next()?;
+        self.functions.push(Function {
+            name,
+            result,
+            parameters,
+            body: Body {
+                first: self.token,
+                rest: self.lex.state(),
+            },
+        });
+        // The body was captured for inlining; skip it so top-level parsing
+        // resumes after its closing brace.
+        let mut depth = 1usize;
+        while depth > 0 {
+            match self.token.kind {
+                Kind::Punct("{") => depth += 1,
+                Kind::Punct("}") => depth -= 1,
+                Kind::End => return Err(self.token.error("expected `}` to end the function")),
+                _ => {}
+            }
+            self.next()?;
+        }
+        Ok(())
     }
 
     fn assignment(&mut self) -> Result<(), Diagnostic> {
@@ -523,9 +825,15 @@ impl<'a> Parser<'a> {
                     if let Some(width) = width(token) {
                         return self.constructor(token, width, depth + 1);
                     }
-                    return Err(
-                        token.error(format!("unsupported function or constructor `{name}`"))
-                    );
+                    let (_width, value) = self.invoke(token, name, depth + 1)?;
+                    let Some(value) = value else {
+                        return Err(token.error(format!("`{name}` returns no value")));
+                    };
+                    return Ok(Expr {
+                        value: Value::Float(value),
+                        constant: false,
+                        pos: token.pos,
+                    });
                 }
                 if keyword(name) {
                     return Err(token.error(format!("unsupported expression `{name}`")));
@@ -682,22 +990,42 @@ pub(super) fn compile(stage: ShaderStage, src: &str) -> Result<Compiled, Diagnos
         attributes: [None; 2],
         varying: None,
         nodes: Vec::new(),
+        functions: Vec::new(),
+        active: Vec::new(),
+        result: None,
+        return_value: None,
+        returned: false,
+        depth: 0,
     };
     let mut end_main = None;
     while !matches!(p.token.kind, Kind::End) {
-        if p.token.is("void") {
+        let ty = p.token;
+        let result = width(ty);
+        if ty.is("void") || result.is_some() {
+            // State just after the type, restored if this is a declaration.
+            let saved = p.lex.state();
             p.next()?;
-            let main = p.expect("main")?;
-            if end_main.is_some() {
-                return Err(main.error("duplicate definition of main"));
+            let name_token = p.next()?;
+            let Kind::Ident(name) = name_token.kind else {
+                return Err(name_token.error("expected a name"));
+            };
+            if p.token.is("(") {
+                if name == "main" {
+                    if end_main.is_some() {
+                        return Err(name_token.error("duplicate definition of main"));
+                    }
+                    p.main_parameters(name_token, result)?;
+                    end_main = Some(p.block(0)?);
+                } else {
+                    p.function(result, name_token, name)?;
+                }
+            } else {
+                // A global variable declaration such as `int x = 1;`.
+                p.lex.resume(saved);
+                p.token = ty;
+                p.declaration(None)?;
             }
-            p.expect("(")?;
-            p.eat("void")?;
-            p.expect(")")?;
-            end_main = Some(p.block(0)?);
-        } else if matches!(p.token.kind, Kind::Ident("attribute" | "varying" | "const"))
-            || width(p.token).is_some()
-        {
+        } else if matches!(p.token.kind, Kind::Ident("attribute" | "varying" | "const")) {
             p.declaration(None)?;
         } else {
             return Err(p.token.error("unsupported global declaration; expected an attribute, varying, variable or `void main()`"));

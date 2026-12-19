@@ -311,6 +311,46 @@ mod tests {
     }
 
     #[test]
+    fn inlines_functions_with_parameters_and_returns() -> Result<(), Diagnostic> {
+        let fs = shader(
+            ShaderStage::Fragment,
+            "float scale(float x) { return x * 2.0; }
+            float twice(float x) { float y = scale(x); return y + 0.5; }
+            void main() { gl_FragColor = vec4(twice(0.25)); }",
+        );
+        // The call result must reach the render target through inlined code.
+        assert!(!fs.0.words.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_recursion_and_bad_returns() {
+        let recursion = error(compile(
+            ShaderStage::Fragment,
+            "float f(float x) { return f(x); } void main() { gl_FragColor = vec4(f(1.0)); }",
+        ));
+        assert!(recursion.contains("recursive"), "{recursion}");
+        let missing = error(compile(
+            ShaderStage::Fragment,
+            "float f() { } void main() { gl_FragColor = vec4(f()); }",
+        ));
+        assert!(missing.contains("without returning"), "{missing}");
+        let value_from_void = error(compile(
+            ShaderStage::Fragment,
+            "void f() { return 1.0; } void main() { f(); }",
+        ));
+        assert!(
+            value_from_void.contains("cannot return a value"),
+            "{value_from_void}"
+        );
+        let no_value = error(compile(
+            ShaderStage::Fragment,
+            "float f() { return; } void main() { gl_FragColor = vec4(f()); }",
+        ));
+        assert!(no_value.contains("must return a value"), "{no_value}");
+    }
+
+    #[test]
     fn diagnoses_invalid_source() {
         let cases = [
             ("void main(){gl_FragColor = missing;}", "undefined variable"),
