@@ -30,5 +30,9 @@ volt-isa-arm64 = { workspace = true }
 volt-isa-riscv = { workspace = true }
 volt-isa-sass = { workspace = true }
 
+[dev-dependencies]
+volt-ir = { workspace = true, features = ["alloc"] }
+volt-opt = { workspace = true, features = ["alloc"] }
+
 [lints]
 workspace = true
