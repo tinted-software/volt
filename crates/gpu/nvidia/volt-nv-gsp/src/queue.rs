@@ -71,24 +71,29 @@ impl XorChecksum {
     fn update(&mut self, mut data: &[u8]) {
         if self.pending_len > 0 {
             let take = (8 - self.pending_len).min(data.len());
-            self.pending[self.pending_len..self.pending_len + take].copy_from_slice(&data[..take]);
+            if let (Some(dst), Some(src)) = (
+                self.pending
+                    .get_mut(self.pending_len..self.pending_len + take),
+                data.get(..take),
+            ) {
+                dst.copy_from_slice(src);
+            }
             self.pending_len += take;
-            data = &data[take..];
+            data = data.get(take..).unwrap_or(&[]);
             if self.pending_len == 8 {
                 self.acc ^= u64::from_le_bytes(self.pending);
                 self.pending = [0u8; 8];
                 self.pending_len = 0;
             }
         }
-        let mut chunks = data.chunks_exact(8);
-        for chunk in &mut chunks {
-            self.acc ^= u64::from_le_bytes([
-                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-            ]);
+        let (chunks, rem) = data.as_chunks::<8>();
+        for chunk in chunks {
+            self.acc ^= u64::from_le_bytes(*chunk);
         }
-        let rem = chunks.remainder();
-        if !rem.is_empty() {
-            self.pending[..rem.len()].copy_from_slice(rem);
+        if !rem.is_empty()
+            && let Some(dst) = self.pending.get_mut(..rem.len())
+        {
+            dst.copy_from_slice(rem);
             self.pending_len = rem.len();
         }
     }
@@ -115,9 +120,10 @@ impl<'a> GspRingQueue<'a> {
     /// Requires `buf.len()` to be a multiple of `GSP_PAGE_SIZE` with at least 3 pages
     /// (1 metadata page + >= 2 ring data pages).
     pub fn new(buf: &'a mut [u8]) -> Result<Self> {
-        if buf.len() % GSP_PAGE_SIZE != 0 {
+        if !buf.len().is_multiple_of(GSP_PAGE_SIZE) {
             return Err(Error::Misaligned);
         }
+
         let total_pages = buf.len() / GSP_PAGE_SIZE;
         if total_pages < 3 {
             return Err(Error::BufferTooSmall);
@@ -141,34 +147,40 @@ impl<'a> GspRingQueue<'a> {
 
     #[inline]
     pub fn write_ptr(&self) -> u32 {
-        u32::from_le_bytes([
-            self.buf[META_WRITE_PTR_OFFSET],
-            self.buf[META_WRITE_PTR_OFFSET + 1],
-            self.buf[META_WRITE_PTR_OFFSET + 2],
-            self.buf[META_WRITE_PTR_OFFSET + 3],
-        ])
+        self.buf
+            .get(META_WRITE_PTR_OFFSET..META_WRITE_PTR_OFFSET + 4)
+            .and_then(|s| <[u8; 4]>::try_from(s).ok())
+            .map(u32::from_le_bytes)
+            .unwrap_or(0)
     }
 
     #[inline]
     pub fn set_write_ptr(&mut self, ptr: u32) {
-        self.buf[META_WRITE_PTR_OFFSET..META_WRITE_PTR_OFFSET + 4]
-            .copy_from_slice(&ptr.to_le_bytes());
+        if let Some(dst) = self
+            .buf
+            .get_mut(META_WRITE_PTR_OFFSET..META_WRITE_PTR_OFFSET + 4)
+        {
+            dst.copy_from_slice(&ptr.to_le_bytes());
+        }
     }
 
     #[inline]
     pub fn read_ptr(&self) -> u32 {
-        u32::from_le_bytes([
-            self.buf[META_READ_PTR_OFFSET],
-            self.buf[META_READ_PTR_OFFSET + 1],
-            self.buf[META_READ_PTR_OFFSET + 2],
-            self.buf[META_READ_PTR_OFFSET + 3],
-        ])
+        self.buf
+            .get(META_READ_PTR_OFFSET..META_READ_PTR_OFFSET + 4)
+            .and_then(|s| <[u8; 4]>::try_from(s).ok())
+            .map(u32::from_le_bytes)
+            .unwrap_or(0)
     }
 
     #[inline]
     pub fn set_read_ptr(&mut self, ptr: u32) {
-        self.buf[META_READ_PTR_OFFSET..META_READ_PTR_OFFSET + 4]
-            .copy_from_slice(&ptr.to_le_bytes());
+        if let Some(dst) = self
+            .buf
+            .get_mut(META_READ_PTR_OFFSET..META_READ_PTR_OFFSET + 4)
+        {
+            dst.copy_from_slice(&ptr.to_le_bytes());
+        }
     }
 
     /// Returns the number of free 4KB pages available for TX (leaves 1 sentinel page).
@@ -214,7 +226,7 @@ impl<'a> GspRingQueue<'a> {
         rpc_hdr.encode(&mut ByteWriter::new(&mut rpc_buf))?;
 
         let mut csum = XorChecksum::default();
-        csum.update(&elem_buf[CHECKSUM_FIELD_OFFSET..]);
+        csum.update(elem_buf.get(CHECKSUM_FIELD_OFFSET..).unwrap_or(&[]));
         csum.update(&rpc_buf);
         csum.update(payload);
         elem_hdr.check_sum = csum.finish();
@@ -260,23 +272,25 @@ impl<'a> GspRingQueue<'a> {
 
         let rpc_hdr = GspRpcHeader::decode(&mut ByteView::new(&rpc_buf))?;
         let payload_len = rpc_hdr.payload_len()?;
-        if payload_len > payload_out.len() {
-            return Err(Error::BufferTooSmall);
-        }
+        let payload_slice = payload_out
+            .get_mut(..payload_len)
+            .ok_or(Error::BufferTooSmall)?;
 
-        self.read_wrapped(
-            start_page,
-            &mut byte_cursor,
-            &mut payload_out[..payload_len],
-        );
+        self.read_wrapped(start_page, &mut byte_cursor, payload_slice);
 
         // Verify XOR checksum (clearing the stored checksum field during calculation).
         let mut elem_check = elem_buf;
-        elem_check[CHECKSUM_FIELD_OFFSET..CHECKSUM_FIELD_OFFSET + 4].fill(0);
+        if let Some(slot) = elem_check.get_mut(CHECKSUM_FIELD_OFFSET..CHECKSUM_FIELD_OFFSET + 4) {
+            slot.fill(0);
+        }
         let mut csum = XorChecksum::default();
-        csum.update(&elem_check[CHECKSUM_FIELD_OFFSET..]);
+        csum.update(elem_check.get(CHECKSUM_FIELD_OFFSET..).unwrap_or(&[]));
         csum.update(&rpc_buf);
-        csum.update(&payload_out[..payload_len]);
+        csum.update(
+            payload_out
+                .get(..payload_len)
+                .ok_or(Error::BufferTooSmall)?,
+        );
         if csum.finish() != elem_hdr.check_sum {
             return Err(Error::InvalidEncoding);
         }
@@ -292,9 +306,13 @@ impl<'a> GspRingQueue<'a> {
             let ring_offset = ((start_page as usize) * GSP_PAGE_SIZE + *cursor) % data_bytes;
             let chunk = src.len().min(data_bytes - ring_offset);
             let abs = GSP_PAGE_SIZE + ring_offset;
-            self.buf[abs..abs + chunk].copy_from_slice(&src[..chunk]);
+            let (Some(dst), Some(s)) = (self.buf.get_mut(abs..abs + chunk), src.get(..chunk))
+            else {
+                return;
+            };
+            dst.copy_from_slice(s);
             *cursor += chunk;
-            src = &src[chunk..];
+            src = src.get(chunk..).unwrap_or(&[]);
         }
     }
 
@@ -304,7 +322,10 @@ impl<'a> GspRingQueue<'a> {
             let ring_offset = ((start_page as usize) * GSP_PAGE_SIZE + cursor) % data_bytes;
             let chunk = len.min(data_bytes - ring_offset);
             let abs = GSP_PAGE_SIZE + ring_offset;
-            self.buf[abs..abs + chunk].fill(0);
+            let Some(dst) = self.buf.get_mut(abs..abs + chunk) else {
+                return;
+            };
+            dst.fill(0);
             cursor += chunk;
             len -= chunk;
         }
@@ -316,9 +337,12 @@ impl<'a> GspRingQueue<'a> {
             let ring_offset = ((start_page as usize) * GSP_PAGE_SIZE + *cursor) % data_bytes;
             let chunk = dst.len().min(data_bytes - ring_offset);
             let abs = GSP_PAGE_SIZE + ring_offset;
-            dst[..chunk].copy_from_slice(&self.buf[abs..abs + chunk]);
+            let (Some(d), Some(s)) = (dst.get_mut(..chunk), self.buf.get(abs..abs + chunk)) else {
+                return;
+            };
+            d.copy_from_slice(s);
             *cursor += chunk;
-            dst = &mut dst[chunk..];
+            dst = dst.get_mut(chunk..).unwrap_or(&mut []);
         }
     }
 }
@@ -328,27 +352,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ring_queue_wrap_around_and_checksum() {
+    fn ring_queue_wrap_around_and_checksum() -> Result<()> {
         // 1 metadata page + 4 ring pages = 5 * 4096 bytes.
         let mut backing = [0u8; 5 * GSP_PAGE_SIZE];
-        let mut q = GspRingQueue::new(&mut backing).unwrap();
+        let mut q = GspRingQueue::new(&mut backing)?;
         q.reset();
         assert_eq!(q.num_pages(), 4);
         assert_eq!(q.free_pages(), 3);
 
         // Push 2 single-page RPCs, pop them, then push a multi-page RPC that wraps across page 3 -> 0.
         let p1 = b"gsp-system-info";
-        assert_eq!(q.push_rpc(RpcFunction::GspRmControl, 1, p1).unwrap(), 1);
-        assert_eq!(q.push_rpc(RpcFunction::AllocRoot, 2, b"reg").unwrap(), 2);
+        assert_eq!(q.push_rpc(RpcFunction::GspRmControl, 1, p1)?, 1);
+        assert_eq!(q.push_rpc(RpcFunction::AllocRoot, 2, b"reg")?, 2);
 
         let mut out = [0u8; 6000];
-        let (h1, l1) = q.pop_rpc(&mut out).unwrap().unwrap();
+        let (h1, l1) = q.pop_rpc(&mut out)?.ok_or(Error::WouldBlock)?;
         assert_eq!(h1.sequence, 1);
-        assert_eq!(&out[..l1], p1);
+        assert_eq!(out.get(..l1), Some(p1.as_slice()));
 
-        let (h2, l2) = q.pop_rpc(&mut out).unwrap().unwrap();
+        let (h2, l2) = q.pop_rpc(&mut out)?.ok_or(Error::WouldBlock)?;
         assert_eq!(h2.sequence, 2);
-        assert_eq!(&out[..l2], b"reg");
+        assert_eq!(out.get(..l2), Some(b"reg".as_slice()));
         assert!(q.is_empty());
 
         // Multi-page payload (> 4096 bytes) starting at page 2, wrapping past page 3 into page 0.
@@ -357,27 +381,32 @@ mod tests {
             *b = (i & 0xFF) as u8;
         }
         // Uses 2 pages: page 2 and page 3 -> next write_ptr wraps to 0.
-        assert_eq!(q.push_rpc(RpcFunction::GspRmAlloc, 3, &big).unwrap(), 0);
+        assert_eq!(q.push_rpc(RpcFunction::GspRmAlloc, 3, &big)?, 0);
 
-        let (h3, l3) = q.pop_rpc(&mut out).unwrap().unwrap();
+        let (h3, l3) = q.pop_rpc(&mut out)?.ok_or(Error::WouldBlock)?;
         assert_eq!(h3.sequence, 3);
         assert_eq!(l3, big.len());
-        assert_eq!(&out[..l3], &big[..]);
+        assert_eq!(out.get(..l3), Some(big.as_slice()));
         assert!(q.is_empty());
+        Ok(())
     }
 
     #[test]
-    fn ring_queue_detects_corrupted_payload() {
+    fn ring_queue_detects_corrupted_payload() -> Result<()> {
         let mut backing = [0u8; 4 * GSP_PAGE_SIZE];
-        let mut q = GspRingQueue::new(&mut backing).unwrap();
+        let mut q = GspRingQueue::new(&mut backing)?;
         q.reset();
-        q.push_rpc(RpcFunction::GspInitDone, 7, b"hello").unwrap();
+        q.push_rpc(RpcFunction::GspInitDone, 7, b"hello")?;
 
         // Corrupt a byte inside page 0 of the ring (absolute offset 4096 + 80).
-        backing[GSP_PAGE_SIZE + GSP_MSG_ELEMENT_HEADER_SIZE + GspRpcHeader::SIZE] ^= 0xFF;
+        let corrupt = backing
+            .get_mut(GSP_PAGE_SIZE + GSP_MSG_ELEMENT_HEADER_SIZE + GspRpcHeader::SIZE)
+            .ok_or(Error::BufferTooSmall)?;
+        *corrupt ^= 0xFF;
 
-        let mut q2 = GspRingQueue::new(&mut backing).unwrap();
+        let mut q2 = GspRingQueue::new(&mut backing)?;
         let mut out = [0u8; 64];
         assert_eq!(q2.pop_rpc(&mut out), Err(Error::InvalidEncoding));
+        Ok(())
     }
 }

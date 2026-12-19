@@ -719,8 +719,8 @@ pub unsafe extern "C" fn volt_nv_linux_fsp_cot_boot(
     res.post_hwcfg2 = hal.bar0().read32(gsp::reg(gsp::FALCON_HWCFG2)).unwrap_or(0);
     res.post_wpr2_lo = hal.bar0().read32(0x001F_A824).unwrap_or(0);
     res.post_wpr2_hi = hal.bar0().read32(0x001F_A828).unwrap_or(0);
-    for i in 0..4 {
-        res.fsp_scratch2[i] = hal.bar0().read32(0x008F_0320 + i * 4).unwrap_or(0);
+    for (i, slot) in res.fsp_scratch2.iter_mut().enumerate() {
+        *slot = hal.bar0().read32(0x008F_0320 + i * 4).unwrap_or(0);
     }
     res.gsp_mbx0 = hal.bar0().read32(0x0011_0804).unwrap_or(0);
     res.hubmmu_wpr2_lo = hal.bar0().read32(0x0088_A824).unwrap_or(0);
@@ -960,14 +960,15 @@ pub unsafe extern "C" fn volt_nv_linux_prep_gsp_init(
     }
     let cmdq_off = 4096usize;
     let statq_off = cmdq_off + (CMD_PAGES as usize) * 4096;
-    shared_q[cmdq_off..statq_off + (STAT_PAGES as usize) * 4096].fill(0);
+    let Some(q_area) = shared_q.get_mut(cmdq_off..statq_off + (STAT_PAGES as usize) * 4096) else {
+        return -22;
+    };
+    q_area.fill(0);
     let tx_hdr = MsgqTxHeaderV2::new(CMD_PAGES * 4096, 4096, 4096);
-    if tx_hdr
-        .encode(&mut ByteWriter::new(
-            &mut shared_q[cmdq_off..cmdq_off + MsgqTxHeaderV2::SIZE],
-        ))
-        .is_err()
-    {
+    let Some(tx_hdr_slice) = shared_q.get_mut(cmdq_off..cmdq_off + MsgqTxHeaderV2::SIZE) else {
+        return -22;
+    };
+    if tx_hdr.encode(&mut ByteWriter::new(tx_hdr_slice)).is_err() {
         return -22;
     }
     let _ = pci_val;
@@ -991,10 +992,10 @@ pub unsafe extern "C" fn volt_nv_linux_prep_gsp_init(
     wpr_meta.elf_data_offset = cc_dma as u32;
     wpr_meta.elf_code_size = (cc_dma >> 32) as u32;
     wpr_meta.elf_data_size = 4096;
-    if wpr_meta
-        .encode(&mut ByteWriter::new(&mut meta_page[0x000..0x100]))
-        .is_err()
-    {
+    let Some(wpr_slice) = meta_page.get_mut(0x000..0x100) else {
+        return -22;
+    };
+    if wpr_meta.encode(&mut ByteWriter::new(wpr_slice)).is_err() {
         return -22;
     }
 
@@ -1011,10 +1012,10 @@ pub unsafe extern "C" fn volt_nv_linux_prep_gsp_init(
     // if pa/size are zero.
     gsp_args.rm_state_monitor_pa = meta_dma + 0x69000;
     gsp_args.rm_state_monitor_size = 4096;
-    if gsp_args
-        .encode(&mut ByteWriter::new(&mut meta_page[0x1000..0x1100]))
-        .is_err()
-    {
+    let Some(args_slice) = meta_page.get_mut(0x1000..0x1100) else {
+        return -22;
+    };
+    if gsp_args.encode(&mut ByteWriter::new(args_slice)).is_err() {
         return -22;
     }
 
@@ -1034,9 +1035,15 @@ pub unsafe extern "C" fn volt_nv_linux_prep_gsp_init(
     for &(_, off, _) in &log_regions {
         let pa = meta_dma + off as u64;
         // Write GPA into word 1 of each log buffer (after put pointer), matching kernel_gsp.c:4661.
-        meta_page[off + 8..off + 16].copy_from_slice(&pa.to_le_bytes());
+        let Some(dst) = meta_page.get_mut(off + 8..off + 16) else {
+            return -22;
+        };
+        dst.copy_from_slice(&pa.to_le_bytes());
     }
-    let mut libos_w = ByteWriter::new(&mut meta_page[0x3000..0x3400]);
+    let Some(libos_slice) = meta_page.get_mut(0x3000..0x3400) else {
+        return -22;
+    };
+    let mut libos_w = ByteWriter::new(libos_slice);
     for (tag, off, size) in log_regions {
         let pa = meta_dma + off as u64;
         let region = LibosMemoryRegionInitArgument::new(
@@ -1071,10 +1078,10 @@ pub unsafe extern "C" fn volt_nv_linux_prep_gsp_init(
     // 6. Encode `GspFmcBootParams` @ meta+0x2000 (Page 2) pointing to WPR2 meta (+0x0000) & LibOS args (+0x3000).
     let fmc_params =
         GspFmcBootParams::new_cold_boot(meta_dma, GspFwWprMeta::SIZE as u32, meta_dma + 0x3000);
-    if fmc_params
-        .encode(&mut ByteWriter::new(&mut meta_page[0x2000..0x2100]))
-        .is_err()
-    {
+    let Some(fmc_slice) = meta_page.get_mut(0x2000..0x2100) else {
+        return -22;
+    };
+    if fmc_params.encode(&mut ByteWriter::new(fmc_slice)).is_err() {
         return -22;
     }
 
@@ -1170,8 +1177,8 @@ pub unsafe extern "C" fn volt_nv_linux_poll_gsp_init(
                 *b = core::ptr::read_volatile(src.add(i));
             }
         }
-        if let Ok(their) = MsgqTxHeaderV2::decode(&mut volt_core::ByteView::new(&hdr_bytes)) {
-            if mq.rx_link(
+        if let Ok(their) = MsgqTxHeaderV2::decode(&mut volt_core::ByteView::new(&hdr_bytes))
+            && mq.rx_link(
                 &mut regs,
                 &their,
                 STATQ_LEN as u32,
@@ -1179,9 +1186,8 @@ pub unsafe extern "C" fn volt_nv_linux_poll_gsp_init(
                 gsp_msgq_head(0),
                 gsp_msgq_tail(0),
             ) == 0
-            {
-                break;
-            }
+        {
+            break;
         }
         if hal.clock().now_ns() >= deadline {
             out_ref.last_rpc_fn =
@@ -1226,20 +1232,24 @@ pub unsafe extern "C" fn volt_nv_linux_poll_gsp_init(
 
     const PAYLOAD_OFF: usize = ELEM_HDR_BYTES;
     const GMC_DATA_OFF: usize = PAYLOAD_OFF + GMCAPI_HDR_BYTES;
-    let kv_len = match encode_system_info_kv(&mut staging[GMC_DATA_OFF..], &kv) {
-        Ok(n) => n,
-        Err(_) => return -22,
+    let Some(kv_dst) = staging.get_mut(GMC_DATA_OFF..) else {
+        return -22;
+    };
+    let Ok(kv_len) = encode_system_info_kv(kv_dst, &kv) else {
+        return -22;
     };
     let req_seq = 1u64;
-    let payload_len = match write_gmcapi_header_in_place(
-        &mut staging[PAYLOAD_OFF..],
+    let Some(hdr_dst) = staging.get_mut(PAYLOAD_OFF..) else {
+        return -22;
+    };
+    let Ok(payload_len) = write_gmcapi_header_in_place(
+        hdr_dst,
         GMCAPI_CMD_GSP_INIT,
         req_seq,
         kv_len as u32,
         GSP_INIT_MAX_RESPONSE,
-    ) {
-        Ok(n) => n,
-        Err(_) => return -22,
+    ) else {
+        return -22;
     };
 
     let mut mem = SharedQueueMem {
@@ -1287,9 +1297,11 @@ pub unsafe extern "C" fn volt_nv_linux_poll_gsp_init(
                             out_ref.gsp_init_status = hdr.union_word;
                             out_ref.gsp_init_resp_bytes = hdr.size;
                             if hdr.union_word == 0 {
-                                let kv_resp =
-                                    &payload[GMCAPI_HDR_BYTES..GMCAPI_HDR_BYTES + hdr.data_len];
-                                if decode_static_config(kv_resp, &mut out_ref.static_cfg).is_ok() {
+                                if let Some(kv_resp) =
+                                    payload.get(GMCAPI_HDR_BYTES..GMCAPI_HDR_BYTES + hdr.data_len)
+                                    && decode_static_config(kv_resp, &mut out_ref.static_cfg)
+                                        .is_ok()
+                                {
                                     out_ref.static_config_ok = 1;
                                 }
                                 break 0;
@@ -1300,33 +1312,32 @@ pub unsafe extern "C" fn volt_nv_linux_poll_gsp_init(
                         }
                     }
                 } else if nvdm_type == NVDM_TYPE_RM_RPC
-                    && payload.len() >= volt_nv_gsp::rpc::GspRpcHeader::SIZE
+                    && let Some(rpc_hdr_slice) = payload.get(..volt_nv_gsp::rpc::GspRpcHeader::SIZE)
+                    && let Ok(rpc) = volt_nv_gsp::rpc::GspRpcHeader::decode(
+                        &mut volt_core::ByteView::new(rpc_hdr_slice),
+                    )
                 {
-                    if let Ok(rpc) =
-                        volt_nv_gsp::rpc::GspRpcHeader::decode(&mut volt_core::ByteView::new(
-                            &payload[..volt_nv_gsp::rpc::GspRpcHeader::SIZE],
-                        ))
-                    {
-                        out_ref.last_rpc_fn = rpc.rpc_function;
-                        match rpc.rpc_function {
-                            0x1002 => {
-                                let seq_payload = &payload[volt_nv_gsp::rpc::GspRpcHeader::SIZE..];
-                                if let Ok(h) = volt_nv_gsp::sequencer::execute_cpu_sequencer(
-                                    seq_payload,
-                                    hal.bar0(),
-                                    hal.clock(),
-                                ) {
-                                    out_ref.seq_cmds_executed = out_ref
-                                        .seq_cmds_executed
-                                        .saturating_add(h.cmd_index.min(0xFF) as u8);
-                                }
+                    out_ref.last_rpc_fn = rpc.rpc_function;
+                    match rpc.rpc_function {
+                        0x1002 => {
+                            let seq_payload = payload
+                                .get(volt_nv_gsp::rpc::GspRpcHeader::SIZE..)
+                                .unwrap_or(&[]);
+                            if let Ok(h) = volt_nv_gsp::sequencer::execute_cpu_sequencer(
+                                seq_payload,
+                                hal.bar0(),
+                                hal.clock(),
+                            ) {
+                                out_ref.seq_cmds_executed = out_ref
+                                    .seq_cmds_executed
+                                    .saturating_add(h.cmd_index.min(0xFF) as u8);
                             }
-                            0x1001 => {
-                                out_ref.gsp_init_status = rpc.rpc_result;
-                                break if rpc.rpc_result == 0 { 0 } else { -5 };
-                            }
-                            _ => {}
                         }
+                        0x1001 => {
+                            out_ref.gsp_init_status = rpc.rpc_result;
+                            break if rpc.rpc_result == 0 { 0 } else { -5 };
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -1430,18 +1441,17 @@ pub unsafe extern "C" fn volt_nv_linux_gsp_suspend(
     // Stage 8 zero bytes of `GmcApiGspSuspendParams.flags` after GMCAPI_HEADER.
     const PAYLOAD_OFF: usize = ELEM_HDR_BYTES;
     const GMC_DATA_OFF: usize = PAYLOAD_OFF + GMCAPI_HDR_BYTES;
-    for b in &mut staging[GMC_DATA_OFF..GMC_DATA_OFF + 8] {
-        *b = 0;
-    }
+    let Some(flags_slice) = staging.get_mut(GMC_DATA_OFF..GMC_DATA_OFF + 8) else {
+        return -22;
+    };
+    flags_slice.fill(0);
     let seq = u64::from(st.rpc_seq);
     st.rpc_seq = st.rpc_seq.wrapping_add(1);
-    let Ok(payload_len) = write_gmcapi_header_in_place(
-        &mut staging[PAYLOAD_OFF..],
-        GMCAPI_CMD_GSP_SUSPEND,
-        seq,
-        8,
-        0,
-    ) else {
+    let Some(hdr_dst) = staging.get_mut(PAYLOAD_OFF..) else {
+        return -22;
+    };
+    let Ok(payload_len) = write_gmcapi_header_in_place(hdr_dst, GMCAPI_CMD_GSP_SUSPEND, seq, 8, 0)
+    else {
         return -22;
     };
 
@@ -1661,11 +1671,8 @@ pub unsafe extern "C" fn volt_nv_linux_probe_rm_controls(
     const TIMEOUT_MS: u32 = 2000;
 
     // 1. NV2080_CTRL_CMD_PERF_GET_CURRENT_PSTATE (0x2080_2068, 4 B)
-    {
-        let p = &mut param_buf[..ctrl::LEN_PERF_GET_CURRENT_PSTATE];
-        for b in p.iter_mut() {
-            *b = 0;
-        }
+    if let Some(p) = param_buf.get_mut(..ctrl::LEN_PERF_GET_CURRENT_PSTATE) {
+        p.fill(0);
         if let Ok((rm_st, copied)) = client.rm_control(
             &mut regs,
             &mut mem,
@@ -1679,22 +1686,20 @@ pub unsafe extern "C" fn volt_nv_linux_probe_rm_controls(
             TIMEOUT_MS,
         ) {
             out_ref.pstate_status = rm_st;
-            if rm_st == 0 && copied >= 4 {
-                let mask = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
-                if let Some(ps) = decode_current_pstate(mask) {
-                    out_ref.pstate = ps;
-                    out_ref.pstate_valid = 1;
-                }
+            if rm_st == 0
+                && copied >= 4
+                && let Ok(mask) = volt_core::ByteView::new(p).read_u32_le()
+                && let Some(ps) = decode_current_pstate(mask)
+            {
+                out_ref.pstate = ps;
+                out_ref.pstate_valid = 1;
             }
         }
     }
 
     // 2. NV2080_CTRL_CMD_CE_UPDATE_CLASS_DB (0x2080_2a06, 4 B)
-    {
-        let p = &mut param_buf[..ctrl::LEN_CE_UPDATE_CLASS_DB];
-        for b in p.iter_mut() {
-            *b = 0;
-        }
+    if let Some(p) = param_buf.get_mut(..ctrl::LEN_CE_UPDATE_CLASS_DB) {
+        p.fill(0);
         if let Ok((rm_st, copied)) = client.rm_control(
             &mut regs,
             &mut mem,
@@ -1708,18 +1713,18 @@ pub unsafe extern "C" fn volt_nv_linux_probe_rm_controls(
             TIMEOUT_MS,
         ) {
             out_ref.ce_db_status = rm_st;
-            if rm_st == 0 && copied >= 4 {
-                out_ref.stubbed_ce_mask = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
+            if rm_st == 0
+                && copied >= 4
+                && let Ok(mask) = volt_core::ByteView::new(p).read_u32_le()
+            {
+                out_ref.stubbed_ce_mask = mask;
             }
         }
     }
 
     // 3. NV2080_CTRL_CMD_INTERNAL_DISPLAY_GET_STATIC_INFO (0x2080_0a01, 32 B)
-    {
-        let p = &mut param_buf[..ctrl::LEN_INTERNAL_DISPLAY_GET_STATIC_INFO];
-        for b in p.iter_mut() {
-            *b = 0;
-        }
+    if let Some(p) = param_buf.get_mut(..ctrl::LEN_INTERNAL_DISPLAY_GET_STATIC_INFO) {
+        p.fill(0);
         if let Ok((rm_st, copied)) = client.rm_control(
             &mut regs,
             &mut mem,
@@ -1733,20 +1738,18 @@ pub unsafe extern "C" fn volt_nv_linux_probe_rm_controls(
             TIMEOUT_MS,
         ) {
             out_ref.disp_status = rm_st;
-            if rm_st == 0 && copied >= ctrl::LEN_INTERNAL_DISPLAY_GET_STATIC_INFO {
-                if let Ok(d) = decode_display_static_info(p) {
-                    out_ref.disp = d;
-                }
+            if rm_st == 0
+                && copied >= ctrl::LEN_INTERNAL_DISPLAY_GET_STATIC_INFO
+                && let Ok(d) = decode_display_static_info(p)
+            {
+                out_ref.disp = d;
             }
         }
     }
 
     // 4. NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_CONTEXT_BUFFERS_INFO (0x2080_0a32, 0x680 B)
-    {
-        let p = &mut param_buf[..ctrl::LEN_INTERNAL_STATIC_KGR_GET_CONTEXT_BUFFERS_INFO];
-        for b in p.iter_mut() {
-            *b = 0;
-        }
+    if let Some(p) = param_buf.get_mut(..ctrl::LEN_INTERNAL_STATIC_KGR_GET_CONTEXT_BUFFERS_INFO) {
+        p.fill(0);
         if let Ok((rm_st, copied)) = client.rm_control(
             &mut regs,
             &mut mem,
@@ -1760,10 +1763,11 @@ pub unsafe extern "C" fn volt_nv_linux_probe_rm_controls(
             TIMEOUT_MS,
         ) {
             out_ref.gr_buf_status = rm_st;
-            if rm_st == 0 && copied >= 0x1A * 8 {
-                if let Ok(gr0) = decode_gr0_context_buffers(p) {
-                    out_ref.gr0 = gr0;
-                }
+            if rm_st == 0
+                && copied >= 0x1A * 8
+                && let Ok(gr0) = decode_gr0_context_buffers(p)
+            {
+                out_ref.gr0 = gr0;
             }
         }
     }
@@ -1773,15 +1777,13 @@ pub unsafe extern "C" fn volt_nv_linux_probe_rm_controls(
         let mut base_index = 0u32;
         let mut total_engines = 0usize;
         for _ in 0..4 {
-            let p = &mut param_buf[..ctrl::LEN_FIFO_GET_DEVICE_INFO_TABLE];
-            for b in p.iter_mut() {
-                *b = 0;
+            let Some(p) = param_buf.get_mut(..ctrl::LEN_FIFO_GET_DEVICE_INFO_TABLE) else {
+                break;
+            };
+            p.fill(0);
+            if let Some(hdr) = p.get_mut(..4) {
+                hdr.copy_from_slice(&base_index.to_le_bytes());
             }
-            let b_le = base_index.to_le_bytes();
-            p[0] = b_le[0];
-            p[1] = b_le[1];
-            p[2] = b_le[2];
-            p[3] = b_le[3];
             match client.rm_control(
                 &mut regs,
                 &mut mem,
@@ -1819,9 +1821,9 @@ pub unsafe extern "C" fn volt_nv_linux_probe_rm_controls(
     // 6. GPU temperature: try public SDK THERMAL_SYSTEM_EXECUTE_V2 (0x2080_0513),
     //    then fallback to THERMAL_CHANNEL_GET_INFO/GET_STATUS (0x2080_853a / 0x2080_853b).
     {
-        let p = &mut param_buf[..ctrl::LEN_THERMAL_SYSTEM_EXECUTE_V2];
-        if encode_thermal_system_read_req(p, 0).is_ok() {
-            if let Ok((rm_st, copied)) = client.rm_control(
+        if let Some(p) = param_buf.get_mut(..ctrl::LEN_THERMAL_SYSTEM_EXECUTE_V2)
+            && encode_thermal_system_read_req(p, 0).is_ok()
+            && let Ok((rm_st, copied)) = client.rm_control(
                 &mut regs,
                 &mut mem,
                 hal.clock(),
@@ -1832,23 +1834,22 @@ pub unsafe extern "C" fn volt_nv_linux_probe_rm_controls(
                 ctrl::THERMAL_SYSTEM_EXECUTE_V2,
                 p,
                 TIMEOUT_MS,
-            ) {
-                out_ref.therm_status = rm_st;
-                if rm_st == 0 && copied >= ctrl::LEN_THERMAL_SYSTEM_EXECUTE_V2 {
-                    let (sensors, temp_opt) = decode_thermal_system_read(p);
-                    out_ref.therm_sensors = sensors;
-                    if let Some(mc) = temp_opt {
-                        out_ref.temp_millic = mc;
-                        out_ref.temp_valid = 1;
-                    }
+            )
+        {
+            out_ref.therm_status = rm_st;
+            if rm_st == 0 && copied >= ctrl::LEN_THERMAL_SYSTEM_EXECUTE_V2 {
+                let (sensors, temp_opt) = decode_thermal_system_read(p);
+                out_ref.therm_sensors = sensors;
+                if let Some(mc) = temp_opt {
+                    out_ref.temp_millic = mc;
+                    out_ref.temp_valid = 1;
                 }
             }
         }
-        if out_ref.temp_valid == 0 {
-            let p_info = &mut param_buf[..ctrl::LEN_THERMAL_CHANNEL_GET_INFO];
-            for b in p_info.iter_mut() {
-                *b = 0;
-            }
+        if out_ref.temp_valid == 0
+            && let Some(p_info) = param_buf.get_mut(..ctrl::LEN_THERMAL_CHANNEL_GET_INFO)
+        {
+            p_info.fill(0);
             if let Ok((0, copied)) = client.rm_control(
                 &mut regs,
                 &mut mem,
@@ -1860,66 +1861,61 @@ pub unsafe extern "C" fn volt_nv_linux_probe_rm_controls(
                 ctrl::THERMAL_CHANNEL_GET_INFO,
                 p_info,
                 TIMEOUT_MS,
-            ) {
-                if copied >= 0x28 {
-                    if let Some(ch) = parse_thermal_channel_info(p_info) {
-                        let p_st = &mut param_buf[..ctrl::LEN_THERMAL_CHANNEL_GET_STATUS];
-                        if encode_thermal_channel_status_req(p_st, ch).is_ok() {
-                            if let Ok((rm_st, c2)) = client.rm_control(
-                                &mut regs,
-                                &mut mem,
-                                hal.clock(),
-                                staging,
-                                rpc_buf,
-                                h_client,
-                                h_subdev,
-                                ctrl::THERMAL_CHANNEL_GET_STATUS,
-                                p_st,
-                                TIMEOUT_MS,
-                            ) {
-                                out_ref.therm_status = rm_st;
-                                if rm_st == 0 && c2 >= ctrl::LEN_THERMAL_CHANNEL_GET_STATUS {
-                                    if let Some(mc) = decode_thermal_channel_status_mc(p_st, ch) {
-                                        out_ref.temp_millic = mc;
-                                        out_ref.temp_valid = 1;
-                                    }
-                                }
-                            }
-                        }
-                    }
+            ) && copied >= 0x28
+                && let Some(ch) = parse_thermal_channel_info(p_info)
+                && let Some(p_st) = param_buf.get_mut(..ctrl::LEN_THERMAL_CHANNEL_GET_STATUS)
+                && encode_thermal_channel_status_req(p_st, ch).is_ok()
+                && let Ok((rm_st, c2)) = client.rm_control(
+                    &mut regs,
+                    &mut mem,
+                    hal.clock(),
+                    staging,
+                    rpc_buf,
+                    h_client,
+                    h_subdev,
+                    ctrl::THERMAL_CHANNEL_GET_STATUS,
+                    p_st,
+                    TIMEOUT_MS,
+                )
+            {
+                out_ref.therm_status = rm_st;
+                if rm_st == 0
+                    && c2 >= ctrl::LEN_THERMAL_CHANNEL_GET_STATUS
+                    && let Some(mc) = decode_thermal_channel_status_mc(p_st, ch)
+                {
+                    out_ref.temp_millic = mc;
+                    out_ref.temp_valid = 1;
                 }
             }
         }
     }
 
     // 7. Clocks: CLK_GET_INFO_V2 (0x2080_9004, 1544 B)
+    if let Some(p) = param_buf.get_mut(..ctrl::LEN_CLK_GET_INFO_V2)
+        && encode_clk_get_info_v2_req(p).is_ok()
+        && let Ok((rm_st, copied)) = client.rm_control(
+            &mut regs,
+            &mut mem,
+            hal.clock(),
+            staging,
+            rpc_buf,
+            h_client,
+            h_subdev,
+            ctrl::CLK_GET_INFO_V2,
+            p,
+            TIMEOUT_MS,
+        )
     {
-        let p = &mut param_buf[..ctrl::LEN_CLK_GET_INFO_V2];
-        if encode_clk_get_info_v2_req(p).is_ok() {
-            if let Ok((rm_st, copied)) = client.rm_control(
-                &mut regs,
-                &mut mem,
-                hal.clock(),
-                staging,
-                rpc_buf,
-                h_client,
-                h_subdev,
-                ctrl::CLK_GET_INFO_V2,
-                p,
-                TIMEOUT_MS,
-            ) {
-                out_ref.clk_status = rm_st;
-                if rm_st == 0 && copied >= ctrl::LEN_CLK_GET_INFO_V2 {
-                    let (gpc, mem_clk) = decode_clk_get_info_v2(p);
-                    if let Some(g) = gpc {
-                        out_ref.gpc_mhz = g;
-                        out_ref.clk_valid |= 1;
-                    }
-                    if let Some(m) = mem_clk {
-                        out_ref.mem_mhz = m;
-                        out_ref.clk_valid |= 2;
-                    }
-                }
+        out_ref.clk_status = rm_st;
+        if rm_st == 0 && copied >= ctrl::LEN_CLK_GET_INFO_V2 {
+            let (gpc, mem_clk) = decode_clk_get_info_v2(p);
+            if let Some(g) = gpc {
+                out_ref.gpc_mhz = g;
+                out_ref.clk_valid |= 1;
+            }
+            if let Some(m) = mem_clk {
+                out_ref.mem_mhz = m;
+                out_ref.clk_valid |= 2;
             }
         }
     }
@@ -2036,11 +2032,8 @@ pub unsafe extern "C" fn volt_nv_linux_query_telemetry(
     const TIMEOUT_MS: u32 = 2000;
 
     // 1. P-state
-    {
-        let p = &mut param_buf[..ctrl::LEN_PERF_GET_CURRENT_PSTATE];
-        for b in p.iter_mut() {
-            *b = 0;
-        }
+    if let Some(p) = param_buf.get_mut(..ctrl::LEN_PERF_GET_CURRENT_PSTATE) {
+        p.fill(0);
         if let Ok((rm_st, copied)) = client.rm_control(
             &mut regs,
             &mut mem,
@@ -2054,22 +2047,20 @@ pub unsafe extern "C" fn volt_nv_linux_query_telemetry(
             TIMEOUT_MS,
         ) {
             out_ref.pstate_status = rm_st;
-            if rm_st == 0 && copied >= 4 {
-                let mask = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
-                if let Some(ps) = decode_current_pstate(mask) {
-                    out_ref.pstate = ps;
-                    out_ref.pstate_valid = 1;
-                }
+            if rm_st == 0
+                && copied >= 4
+                && let Ok(mask) = volt_core::ByteView::new(p).read_u32_le()
+                && let Some(ps) = decode_current_pstate(mask)
+            {
+                out_ref.pstate = ps;
+                out_ref.pstate_valid = 1;
             }
         }
     }
 
     // 2. GPU temperature via thermal channel
-    {
-        let p_info = &mut param_buf[..ctrl::LEN_THERMAL_CHANNEL_GET_INFO];
-        for b in p_info.iter_mut() {
-            *b = 0;
-        }
+    if let Some(p_info) = param_buf.get_mut(..ctrl::LEN_THERMAL_CHANNEL_GET_INFO) {
+        p_info.fill(0);
         if let Ok((0, copied)) = client.rm_control(
             &mut regs,
             &mut mem,
@@ -2081,42 +2072,11 @@ pub unsafe extern "C" fn volt_nv_linux_query_telemetry(
             ctrl::THERMAL_CHANNEL_GET_INFO,
             p_info,
             TIMEOUT_MS,
-        ) {
-            if copied >= 0x28 {
-                if let Some(ch) = parse_thermal_channel_info(p_info) {
-                    let p_st = &mut param_buf[..ctrl::LEN_THERMAL_CHANNEL_GET_STATUS];
-                    if encode_thermal_channel_status_req(p_st, ch).is_ok() {
-                        if let Ok((rm_st, c2)) = client.rm_control(
-                            &mut regs,
-                            &mut mem,
-                            hal.clock(),
-                            staging,
-                            rpc_buf,
-                            h_client,
-                            h_subdev,
-                            ctrl::THERMAL_CHANNEL_GET_STATUS,
-                            p_st,
-                            TIMEOUT_MS,
-                        ) {
-                            out_ref.therm_status = rm_st;
-                            if rm_st == 0 && c2 >= ctrl::LEN_THERMAL_CHANNEL_GET_STATUS {
-                                if let Some(mc) = decode_thermal_channel_status_mc(p_st, ch) {
-                                    out_ref.temp_millic = mc;
-                                    out_ref.temp_valid = 1;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // 3. Clocks
-    {
-        let p = &mut param_buf[..ctrl::LEN_CLK_GET_INFO_V2];
-        if encode_clk_get_info_v2_req(p).is_ok() {
-            if let Ok((rm_st, copied)) = client.rm_control(
+        ) && copied >= 0x28
+            && let Some(ch) = parse_thermal_channel_info(p_info)
+            && let Some(p_st) = param_buf.get_mut(..ctrl::LEN_THERMAL_CHANNEL_GET_STATUS)
+            && encode_thermal_channel_status_req(p_st, ch).is_ok()
+            && let Ok((rm_st, c2)) = client.rm_control(
                 &mut regs,
                 &mut mem,
                 hal.clock(),
@@ -2124,22 +2084,48 @@ pub unsafe extern "C" fn volt_nv_linux_query_telemetry(
                 rpc_buf,
                 h_client,
                 h_subdev,
-                ctrl::CLK_GET_INFO_V2,
-                p,
+                ctrl::THERMAL_CHANNEL_GET_STATUS,
+                p_st,
                 TIMEOUT_MS,
-            ) {
-                out_ref.clk_status = rm_st;
-                if rm_st == 0 && copied >= ctrl::LEN_CLK_GET_INFO_V2 {
-                    let (gpc, mem_clk) = decode_clk_get_info_v2(p);
-                    if let Some(g) = gpc {
-                        out_ref.gpc_mhz = g;
-                        out_ref.clk_valid |= 1;
-                    }
-                    if let Some(m) = mem_clk {
-                        out_ref.mem_mhz = m;
-                        out_ref.clk_valid |= 2;
-                    }
-                }
+            )
+        {
+            out_ref.therm_status = rm_st;
+            if rm_st == 0
+                && c2 >= ctrl::LEN_THERMAL_CHANNEL_GET_STATUS
+                && let Some(mc) = decode_thermal_channel_status_mc(p_st, ch)
+            {
+                out_ref.temp_millic = mc;
+                out_ref.temp_valid = 1;
+            }
+        }
+    }
+
+    // 3. Clocks
+    if let Some(p) = param_buf.get_mut(..ctrl::LEN_CLK_GET_INFO_V2)
+        && encode_clk_get_info_v2_req(p).is_ok()
+        && let Ok((rm_st, copied)) = client.rm_control(
+            &mut regs,
+            &mut mem,
+            hal.clock(),
+            staging,
+            rpc_buf,
+            h_client,
+            h_subdev,
+            ctrl::CLK_GET_INFO_V2,
+            p,
+            TIMEOUT_MS,
+        )
+    {
+        out_ref.clk_status = rm_st;
+        if rm_st == 0 && copied >= ctrl::LEN_CLK_GET_INFO_V2 {
+            let (gpc, mem_clk) = decode_clk_get_info_v2(p);
+            if let Some(g) = gpc {
+                out_ref.gpc_mhz = g;
+                out_ref.clk_valid |= 1;
+            }
+            if let Some(m) = mem_clk {
+                out_ref.mem_mhz = m;
+                out_ref.clk_valid |= 2;
             }
         }
     }
@@ -2377,8 +2363,10 @@ pub unsafe extern "C" fn volt_nv_linux_ce_dma_selftest(
     use volt_nv_gsp::rmapi::*;
     use volt_nv_gsp::vram::*;
 
+    let Some(doorbell_ring_fn) = doorbell_ring else {
+        return -22;
+    };
     if ops.is_null()
-        || doorbell_ring.is_none()
         || shared_q_cpu.is_null()
         || elem_buf.is_null()
         || rpc_scratch.is_null()
@@ -2544,7 +2532,10 @@ pub unsafe extern "C" fn volt_nv_linux_ce_dma_selftest(
 
         // 3. Allocate Client (NV01_ROOT).
         res.step = 3;
-        if encode_client_params(param_buf, H_CLIENT).is_err() {
+        let Some(p) = param_buf.get_mut(..CLIENT_PARAMS_BYTES) else {
+            return -22;
+        };
+        if encode_client_params(p, H_CLIENT).is_err() {
             return -22;
         }
         match client.rm_alloc(
@@ -2557,7 +2548,7 @@ pub unsafe extern "C" fn volt_nv_linux_ce_dma_selftest(
             0,
             H_CLIENT,
             CLASS_ROOT,
-            &mut param_buf[..CLIENT_PARAMS_BYTES],
+            p,
             TIMEOUT_MS,
         ) {
             Ok(0) => client_allocated = true,
@@ -2570,7 +2561,10 @@ pub unsafe extern "C" fn volt_nv_linux_ce_dma_selftest(
 
         // 4. Allocate Device (NV01_DEVICE_0).
         res.step = 4;
-        if encode_device_params(param_buf, H_CLIENT).is_err() {
+        let Some(p) = param_buf.get_mut(..DEVICE_PARAMS_BYTES) else {
+            return -22;
+        };
+        if encode_device_params(p, H_CLIENT).is_err() {
             return -22;
         }
         match client.rm_alloc(
@@ -2583,7 +2577,7 @@ pub unsafe extern "C" fn volt_nv_linux_ce_dma_selftest(
             H_CLIENT,
             H_DEVICE,
             CLASS_DEVICE,
-            &mut param_buf[..DEVICE_PARAMS_BYTES],
+            p,
             TIMEOUT_MS,
         ) {
             Ok(0) => {}
@@ -2596,7 +2590,10 @@ pub unsafe extern "C" fn volt_nv_linux_ce_dma_selftest(
 
         // 5. Allocate Subdevice (NV20_SUBDEVICE_0).
         res.step = 5;
-        if encode_subdevice_params(param_buf).is_err() {
+        let Some(p) = param_buf.get_mut(..SUBDEVICE_PARAMS_BYTES) else {
+            return -22;
+        };
+        if encode_subdevice_params(p).is_err() {
             return -22;
         }
         match client.rm_alloc(
@@ -2609,7 +2606,7 @@ pub unsafe extern "C" fn volt_nv_linux_ce_dma_selftest(
             H_DEVICE,
             H_SUBDEV,
             CLASS_SUBDEVICE,
-            &mut param_buf[..SUBDEVICE_PARAMS_BYTES],
+            p,
             TIMEOUT_MS,
         ) {
             Ok(0) => {}
@@ -2622,7 +2619,10 @@ pub unsafe extern "C" fn volt_nv_linux_ce_dma_selftest(
 
         // 6. Allocate kernel-managed FERMI_VASPACE_A (0x90F1).
         res.step = 6;
-        if encode_vaspace_params(param_buf).is_err() {
+        let Some(p) = param_buf.get_mut(..VASPACE_PARAMS_BYTES) else {
+            return -22;
+        };
+        if encode_vaspace_params(p).is_err() {
             return -22;
         }
         match client.rm_alloc(
@@ -2635,7 +2635,7 @@ pub unsafe extern "C" fn volt_nv_linux_ce_dma_selftest(
             H_DEVICE,
             H_VASPACE,
             CLASS_VASPACE,
-            &mut param_buf[..VASPACE_PARAMS_BYTES],
+            p,
             TIMEOUT_MS,
         ) {
             Ok(0) => {}
@@ -2648,13 +2648,10 @@ pub unsafe extern "C" fn volt_nv_linux_ce_dma_selftest(
 
         // 7. Allocate MMU V3 server-reserved PDEs and register via 0x90F1_0106.
         res.step = 7;
-        vas_root = match vas_alloc_server_pdes_v3(
-            hal.bar0(),
-            &mut win,
-            hal.clock(),
-            pool_ref,
-            &mut param_buf[..SERVER_PDES_PARAMS_BYTES],
-        ) {
+        let Some(p) = param_buf.get_mut(..SERVER_PDES_PARAMS_BYTES) else {
+            return -22;
+        };
+        vas_root = match vas_alloc_server_pdes_v3(hal.bar0(), &mut win, hal.clock(), pool_ref, p) {
             Ok(r) => r,
             Err(_) => return -12,
         };
@@ -2667,7 +2664,7 @@ pub unsafe extern "C" fn volt_nv_linux_ce_dma_selftest(
             H_CLIENT,
             H_VASPACE,
             CMD_VASPACE_COPY_SERVER_RESERVED_PDES,
-            &mut param_buf[..SERVER_PDES_PARAMS_BYTES],
+            p,
             TIMEOUT_MS,
         ) {
             Ok((0, _)) => {}
@@ -2751,7 +2748,10 @@ pub unsafe extern "C" fn volt_nv_linux_ce_dma_selftest(
             notifier_dma: ce_buf_dma + 0x4000,
             notifier_size: 0x30,
         };
-        if encode_channel_params_r620(param_buf, &ch_cfg).is_err() {
+        let Some(p) = param_buf.get_mut(..CHANNEL_ALLOC_BYTES_R620) else {
+            return -22;
+        };
+        if encode_channel_params_r620(p, &ch_cfg).is_err() {
             return -22;
         }
         match client.rm_alloc(
@@ -2764,7 +2764,7 @@ pub unsafe extern "C" fn volt_nv_linux_ce_dma_selftest(
             H_DEVICE,
             H_CHANNEL,
             CLASS_CHANNEL_GB20X,
-            &mut param_buf[..CHANNEL_ALLOC_BYTES_R620],
+            p,
             TIMEOUT_MS,
         ) {
             Ok(0) => {}
@@ -2777,7 +2777,10 @@ pub unsafe extern "C" fn volt_nv_linux_ce_dma_selftest(
 
         // 10. Allocate BLACKWELL_DMA_COPY_B (0xCAB5) under channel.
         res.step = 10;
-        if encode_copy_params(param_buf, ce_index).is_err() {
+        let Some(p) = param_buf.get_mut(..COPY_PARAMS_BYTES) else {
+            return -22;
+        };
+        if encode_copy_params(p, ce_index).is_err() {
             return -22;
         }
         match client.rm_alloc(
@@ -2790,7 +2793,7 @@ pub unsafe extern "C" fn volt_nv_linux_ce_dma_selftest(
             H_CHANNEL,
             H_COPY,
             CLASS_COPY_GB20X,
-            &mut param_buf[..COPY_PARAMS_BYTES],
+            p,
             TIMEOUT_MS,
         ) {
             Ok(0) => {}
@@ -2803,9 +2806,12 @@ pub unsafe extern "C" fn volt_nv_linux_ce_dma_selftest(
 
         // 11. Schedule channel via NVA06F_CTRL_CMD_GPFIFO_SCHEDULE (0xA06F_0103).
         res.step = 11;
-        param_buf[0] = 1; // bEnable
-        param_buf[1] = 0; // bSkipSubmit
-        param_buf[2] = 0; // bSkipEnable
+        let Some(p) = param_buf.get_mut(..SCHEDULE_PARAMS_BYTES) else {
+            return -22;
+        };
+        if let Some(hdr) = p.get_mut(..3) {
+            hdr.copy_from_slice(&[1, 0, 0]);
+        }
         match client.rm_control(
             &mut regs,
             &mut mem,
@@ -2815,7 +2821,7 @@ pub unsafe extern "C" fn volt_nv_linux_ce_dma_selftest(
             H_CLIENT,
             H_CHANNEL,
             CMD_GPFIFO_SCHEDULE,
-            &mut param_buf[..SCHEDULE_PARAMS_BYTES],
+            p,
             TIMEOUT_MS,
         ) {
             Ok((0, _)) => {}
@@ -2830,22 +2836,26 @@ pub unsafe extern "C" fn volt_nv_linux_ce_dma_selftest(
         res.step = 12;
         let token = work_submit_token_gb20x(runlist, CHID);
         res.work_submit_token = token;
-        let _ = write_work_submit_token_notifier(
-            &mut ce_buf[0x4000..0x4030],
-            hal.clock().now_ns(),
-            token,
-        );
+        if let Some(notif) = ce_buf.get_mut(0x4000..0x4030) {
+            let _ = write_work_submit_token_notifier(notif, hal.clock().now_ns(), token);
+        }
 
         // Fill 4 KiB H2D source buffer (+0x2000), zero D2H dest (+0x3000) and semaphore (+0x1800).
         for i in 0..1024u32 {
             let pat = 0xDEAD_0000u32 ^ i.wrapping_mul(0x0101_0101);
             let off = 0x2000 + (i as usize) * 4;
-            ce_buf[off..off + 4].copy_from_slice(&pat.to_le_bytes());
+            if let Some(dst) = ce_buf.get_mut(off..off + 4) {
+                dst.copy_from_slice(&pat.to_le_bytes());
+            }
         }
-        for b in &mut ce_buf[0x3000..0x4000] {
-            *b = core::hint::black_box(0);
+        if let Some(dst) = ce_buf.get_mut(0x3000..0x4000) {
+            for b in dst {
+                *b = core::hint::black_box(0);
+            }
         }
-        ce_buf[0x1800..0x1804].copy_from_slice(&0u32.to_le_bytes());
+        if let Some(sema) = ce_buf.get_mut(0x1800..0x1804) {
+            sema.copy_from_slice(&0u32.to_le_bytes());
+        }
 
         let mut pb_words = [0u32; 32];
         let Ok(pb_dwords) = encode_ce_roundtrip_copy_push(
@@ -2859,12 +2869,17 @@ pub unsafe extern "C" fn volt_nv_linux_ce_dma_selftest(
         ) else {
             return -22;
         };
-        for (i, &w) in pb_words[..pb_dwords].iter().enumerate() {
-            ce_buf[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        for (i, &w) in pb_words.get(..pb_dwords).unwrap_or(&[]).iter().enumerate() {
+            if let Some(dst) = ce_buf.get_mut(i * 4..i * 4 + 4) {
+                dst.copy_from_slice(&w.to_le_bytes());
+            }
         }
         let gp = encode_gpfifo_entry(PB_VA, pb_dwords as u32);
-        ce_buf[0x1000..0x1004].copy_from_slice(&gp[0].to_le_bytes());
-        ce_buf[0x1004..0x1008].copy_from_slice(&gp[1].to_le_bytes());
+        if let Some(dst) = ce_buf.get_mut(0x1000..0x1008) {
+            let (lo, hi) = dst.split_at_mut(4);
+            lo.copy_from_slice(&gp[0].to_le_bytes());
+            hi.copy_from_slice(&gp[1].to_le_bytes());
+        }
 
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
         if win
@@ -2877,8 +2892,7 @@ pub unsafe extern "C" fn volt_nv_linux_ce_dma_selftest(
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
 
         let t0 = hal.clock().now_ns();
-        // SAFETY: `doorbell_ring` checked `is_some()` above.
-        unsafe { (doorbell_ring.unwrap())(doorbell_ctx, token) };
+        unsafe { doorbell_ring_fn(doorbell_ctx, token) };
 
         // 13. Poll completion semaphore (up to 500 ms) and verify all 1024 dwords + VRAM contents!
         res.step = 13;
@@ -2926,8 +2940,8 @@ pub unsafe extern "C" fn volt_nv_linux_ce_dma_selftest(
     })();
 
     // 14. Clean teardown: free RM client hierarchy, flush FB + invalidate VAS TLB, release VRAM pages.
-    if client_allocated {
-        if let Ok(fst) = client.rm_free(
+    if client_allocated
+        && let Ok(fst) = client.rm_free(
             &mut regs,
             &mut mem,
             hal.clock(),
@@ -2936,9 +2950,9 @@ pub unsafe extern "C" fn volt_nv_linux_ce_dma_selftest(
             0,
             H_CLIENT,
             TIMEOUT_MS,
-        ) {
-            res.free_status = fst;
-        }
+        )
+    {
+        res.free_status = fst;
     }
     if vas_root != 0 {
         let _ = win.fb_flush(hal.bar0(), hal.clock());
@@ -3066,8 +3080,10 @@ pub unsafe extern "C" fn volt_nv_linux_ce_copy(
     use volt_nv_gsp::rmapi::*;
     use volt_nv_gsp::vram::*;
 
+    let Some(doorbell_ring_fn) = doorbell_ring else {
+        return -22;
+    };
     if ops.is_null()
-        || doorbell_ring.is_none()
         || shared_q_cpu.is_null()
         || elem_buf.is_null()
         || rpc_scratch.is_null()
@@ -3184,11 +3200,11 @@ pub unsafe extern "C" fn volt_nv_linux_ce_copy(
     }
     let mut src_pages = [0u64; 16];
     let mut dst_pages = [0u64; 16];
-    for i in 0..src_pages_n {
-        src_pages[i] = src_base + (i as u64) * 4096;
+    for (i, slot) in src_pages.iter_mut().enumerate().take(src_pages_n) {
+        *slot = src_base + (i as u64) * 4096;
     }
-    for i in 0..dst_pages_n {
-        dst_pages[i] = dst_base + (i as u64) * 4096;
+    for (i, slot) in dst_pages.iter_mut().enumerate().take(dst_pages_n) {
+        *slot = dst_base + (i as u64) * 4096;
     }
     let src_va = SRC_VA + src_in_page;
     let dst_va = DST_VA + dst_in_page;
@@ -3243,7 +3259,10 @@ pub unsafe extern "C" fn volt_nv_linux_ce_copy(
 
         // 3-5. Client / Device / Subdevice.
         res.step = 3;
-        if encode_client_params(param_buf, H_CLIENT).is_err() {
+        let Some(p) = param_buf.get_mut(..CLIENT_PARAMS_BYTES) else {
+            return -22;
+        };
+        if encode_client_params(p, H_CLIENT).is_err() {
             return -22;
         }
         match client.rm_alloc(
@@ -3256,7 +3275,7 @@ pub unsafe extern "C" fn volt_nv_linux_ce_copy(
             0,
             H_CLIENT,
             CLASS_ROOT,
-            &mut param_buf[..CLIENT_PARAMS_BYTES],
+            p,
             TIMEOUT_MS,
         ) {
             Ok(0) => client_allocated = true,
@@ -3267,7 +3286,10 @@ pub unsafe extern "C" fn volt_nv_linux_ce_copy(
             Err(_) => return -5,
         }
         res.step = 4;
-        if encode_device_params(param_buf, H_CLIENT).is_err() {
+        let Some(p) = param_buf.get_mut(..DEVICE_PARAMS_BYTES) else {
+            return -22;
+        };
+        if encode_device_params(p, H_CLIENT).is_err() {
             return -22;
         }
         match client.rm_alloc(
@@ -3280,7 +3302,7 @@ pub unsafe extern "C" fn volt_nv_linux_ce_copy(
             H_CLIENT,
             H_DEVICE,
             CLASS_DEVICE,
-            &mut param_buf[..DEVICE_PARAMS_BYTES],
+            p,
             TIMEOUT_MS,
         ) {
             Ok(0) => {}
@@ -3291,7 +3313,10 @@ pub unsafe extern "C" fn volt_nv_linux_ce_copy(
             Err(_) => return -5,
         }
         res.step = 5;
-        if encode_subdevice_params(param_buf).is_err() {
+        let Some(p) = param_buf.get_mut(..SUBDEVICE_PARAMS_BYTES) else {
+            return -22;
+        };
+        if encode_subdevice_params(p).is_err() {
             return -22;
         }
         match client.rm_alloc(
@@ -3304,7 +3329,7 @@ pub unsafe extern "C" fn volt_nv_linux_ce_copy(
             H_DEVICE,
             H_SUBDEV,
             CLASS_SUBDEVICE,
-            &mut param_buf[..SUBDEVICE_PARAMS_BYTES],
+            p,
             TIMEOUT_MS,
         ) {
             Ok(0) => {}
@@ -3317,7 +3342,10 @@ pub unsafe extern "C" fn volt_nv_linux_ce_copy(
 
         // 6-7. VA space + MMU V3 server PDEs.
         res.step = 6;
-        if encode_vaspace_params(param_buf).is_err() {
+        let Some(p) = param_buf.get_mut(..VASPACE_PARAMS_BYTES) else {
+            return -22;
+        };
+        if encode_vaspace_params(p).is_err() {
             return -22;
         }
         match client.rm_alloc(
@@ -3330,7 +3358,7 @@ pub unsafe extern "C" fn volt_nv_linux_ce_copy(
             H_DEVICE,
             H_VASPACE,
             CLASS_VASPACE,
-            &mut param_buf[..VASPACE_PARAMS_BYTES],
+            p,
             TIMEOUT_MS,
         ) {
             Ok(0) => {}
@@ -3341,13 +3369,10 @@ pub unsafe extern "C" fn volt_nv_linux_ce_copy(
             Err(_) => return -5,
         }
         res.step = 7;
-        vas_root = match vas_alloc_server_pdes_v3(
-            hal.bar0(),
-            &mut win,
-            hal.clock(),
-            pool_ref,
-            &mut param_buf[..SERVER_PDES_PARAMS_BYTES],
-        ) {
+        let Some(p) = param_buf.get_mut(..SERVER_PDES_PARAMS_BYTES) else {
+            return -22;
+        };
+        vas_root = match vas_alloc_server_pdes_v3(hal.bar0(), &mut win, hal.clock(), pool_ref, p) {
             Ok(r) => r,
             Err(_) => return -12,
         };
@@ -3360,7 +3385,7 @@ pub unsafe extern "C" fn volt_nv_linux_ce_copy(
             H_CLIENT,
             H_VASPACE,
             CMD_VASPACE_COPY_SERVER_RESERVED_PDES,
-            &mut param_buf[..SERVER_PDES_PARAMS_BYTES],
+            p,
             TIMEOUT_MS,
         ) {
             Ok((0, _)) => {}
@@ -3395,7 +3420,7 @@ pub unsafe extern "C" fn volt_nv_linux_ce_copy(
             pool_ref,
             vas_root,
             SRC_VA,
-            &src_pages[..src_pages_n],
+            src_pages.get(..src_pages_n).unwrap_or(&[]),
             src_is_vidmem == 0,
             0,
         )
@@ -3410,7 +3435,7 @@ pub unsafe extern "C" fn volt_nv_linux_ce_copy(
             pool_ref,
             vas_root,
             DST_VA,
-            &dst_pages[..dst_pages_n],
+            dst_pages.get(..dst_pages_n).unwrap_or(&[]),
             dst_is_vidmem == 0,
             0,
         )
@@ -3453,7 +3478,10 @@ pub unsafe extern "C" fn volt_nv_linux_ce_copy(
             notifier_dma: ce_buf_dma + 0x4000,
             notifier_size: 0x30,
         };
-        if encode_channel_params_r620(param_buf, &ch_cfg).is_err() {
+        let Some(p) = param_buf.get_mut(..CHANNEL_ALLOC_BYTES_R620) else {
+            return -22;
+        };
+        if encode_channel_params_r620(p, &ch_cfg).is_err() {
             return -22;
         }
         match client.rm_alloc(
@@ -3466,7 +3494,7 @@ pub unsafe extern "C" fn volt_nv_linux_ce_copy(
             H_DEVICE,
             H_CHANNEL,
             CLASS_CHANNEL_GB20X,
-            &mut param_buf[..CHANNEL_ALLOC_BYTES_R620],
+            p,
             TIMEOUT_MS,
         ) {
             Ok(0) => {}
@@ -3477,7 +3505,10 @@ pub unsafe extern "C" fn volt_nv_linux_ce_copy(
             Err(_) => return -5,
         }
         res.step = 10;
-        if encode_copy_params(param_buf, ce_index).is_err() {
+        let Some(p) = param_buf.get_mut(..COPY_PARAMS_BYTES) else {
+            return -22;
+        };
+        if encode_copy_params(p, ce_index).is_err() {
             return -22;
         }
         match client.rm_alloc(
@@ -3490,7 +3521,7 @@ pub unsafe extern "C" fn volt_nv_linux_ce_copy(
             H_CHANNEL,
             H_COPY,
             CLASS_COPY_GB20X,
-            &mut param_buf[..COPY_PARAMS_BYTES],
+            p,
             TIMEOUT_MS,
         ) {
             Ok(0) => {}
@@ -3503,9 +3534,12 @@ pub unsafe extern "C" fn volt_nv_linux_ce_copy(
 
         // 11. Schedule.
         res.step = 11;
-        param_buf[0] = 1;
-        param_buf[1] = 0;
-        param_buf[2] = 0;
+        let Some(p) = param_buf.get_mut(..SCHEDULE_PARAMS_BYTES) else {
+            return -22;
+        };
+        if let Some(hdr) = p.get_mut(..3) {
+            hdr.copy_from_slice(&[1, 0, 0]);
+        }
         match client.rm_control(
             &mut regs,
             &mut mem,
@@ -3515,7 +3549,7 @@ pub unsafe extern "C" fn volt_nv_linux_ce_copy(
             H_CLIENT,
             H_CHANNEL,
             CMD_GPFIFO_SCHEDULE,
-            &mut param_buf[..SCHEDULE_PARAMS_BYTES],
+            p,
             TIMEOUT_MS,
         ) {
             Ok((0, _)) => {}
@@ -3530,24 +3564,29 @@ pub unsafe extern "C" fn volt_nv_linux_ce_copy(
         res.step = 12;
         let token = work_submit_token_gb20x(runlist, CHID);
         res.work_submit_token = token;
-        let _ = write_work_submit_token_notifier(
-            &mut ce_buf[0x4000..0x4030],
-            hal.clock().now_ns(),
-            token,
-        );
-        ce_buf[0x1800..0x1804].copy_from_slice(&0u32.to_le_bytes());
+        if let Some(notif) = ce_buf.get_mut(0x4000..0x4030) {
+            let _ = write_work_submit_token_notifier(notif, hal.clock().now_ns(), token);
+        }
+        if let Some(sema) = ce_buf.get_mut(0x1800..0x1804) {
+            sema.copy_from_slice(&0u32.to_le_bytes());
+        }
         let mut pb_words = [0u32; 16];
         let Ok(pb_dwords) =
             encode_ce_copy_push(&mut pb_words, src_va, dst_va, size, SEMA_VA, SEMA_MAGIC)
         else {
             return -22;
         };
-        for (i, &w) in pb_words[..pb_dwords].iter().enumerate() {
-            ce_buf[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        for (i, &w) in pb_words.get(..pb_dwords).unwrap_or(&[]).iter().enumerate() {
+            if let Some(dst) = ce_buf.get_mut(i * 4..i * 4 + 4) {
+                dst.copy_from_slice(&w.to_le_bytes());
+            }
         }
         let gp = encode_gpfifo_entry(PB_VA, pb_dwords as u32);
-        ce_buf[0x1000..0x1004].copy_from_slice(&gp[0].to_le_bytes());
-        ce_buf[0x1004..0x1008].copy_from_slice(&gp[1].to_le_bytes());
+        if let Some(dst) = ce_buf.get_mut(0x1000..0x1008) {
+            let (lo, hi) = dst.split_at_mut(4);
+            lo.copy_from_slice(&gp[0].to_le_bytes());
+            hi.copy_from_slice(&gp[1].to_le_bytes());
+        }
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
         if win
             .wr32(hal.bar0(), userd_vram + USERD_GP_PUT_OFFSET, 1)
@@ -3558,7 +3597,7 @@ pub unsafe extern "C" fn volt_nv_linux_ce_copy(
         }
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
         let t0 = hal.clock().now_ns();
-        unsafe { (doorbell_ring.unwrap())(doorbell_ctx, token) };
+        unsafe { doorbell_ring_fn(doorbell_ctx, token) };
 
         // 13. Poll semaphore.
         res.step = 13;
@@ -3583,8 +3622,8 @@ pub unsafe extern "C" fn volt_nv_linux_ce_copy(
     })();
 
     // Teardown (mirrors self-test): free client, invalidate VA TLB, release inst/USERD.
-    if client_allocated {
-        if let Ok(fst) = client.rm_free(
+    if client_allocated
+        && let Ok(fst) = client.rm_free(
             &mut regs,
             &mut mem,
             hal.clock(),
@@ -3593,9 +3632,9 @@ pub unsafe extern "C" fn volt_nv_linux_ce_copy(
             0,
             H_CLIENT,
             TIMEOUT_MS,
-        ) {
-            res.free_status = fst;
-        }
+        )
+    {
+        res.free_status = fst;
     }
     if vas_root != 0 {
         let _ = win.fb_flush(hal.bar0(), hal.clock());
@@ -3772,7 +3811,7 @@ pub unsafe extern "C" fn volt_nv_linux_boot_fmc(
 // ============================================================================
 
 /// Persistent per-fd GPU VA space state (`#[repr(C)]`, kept in sync with `volt_nv_shim.c`).
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 #[repr(C)]
 pub struct VoltVmState {
     pub active: u8,
@@ -3789,7 +3828,7 @@ pub struct VoltVmState {
 const _: () = assert!(core::mem::size_of::<VoltVmState>() == 2088);
 
 /// Persistent scheduled GPFIFO channel state (`#[repr(C)]`, kept in sync with `volt_nv_shim.c`).
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 #[repr(C)]
 pub struct VoltChannelState {
     pub active: u8,
@@ -3988,7 +4027,10 @@ pub unsafe extern "C" fn volt_nv_linux_vm_create(
     let mut rm_st_out = 0u32;
 
     let ret: i32 = (|| -> i32 {
-        if encode_client_params(param_buf, h_client).is_err() {
+        let Some(p) = param_buf.get_mut(..CLIENT_PARAMS_BYTES) else {
+            return -22;
+        };
+        if encode_client_params(p, h_client).is_err() {
             return -22;
         }
         match client.rm_alloc(
@@ -4001,7 +4043,7 @@ pub unsafe extern "C" fn volt_nv_linux_vm_create(
             0,
             h_client,
             CLASS_ROOT,
-            &mut param_buf[..CLIENT_PARAMS_BYTES],
+            p,
             TIMEOUT_MS,
         ) {
             Ok(0) => client_allocated = true,
@@ -4012,7 +4054,10 @@ pub unsafe extern "C" fn volt_nv_linux_vm_create(
             Err(_) => return -5,
         }
 
-        if encode_device_params(param_buf, h_client).is_err() {
+        let Some(p) = param_buf.get_mut(..DEVICE_PARAMS_BYTES) else {
+            return -22;
+        };
+        if encode_device_params(p, h_client).is_err() {
             return -22;
         }
         match client.rm_alloc(
@@ -4025,7 +4070,7 @@ pub unsafe extern "C" fn volt_nv_linux_vm_create(
             h_client,
             h_device,
             CLASS_DEVICE,
-            &mut param_buf[..DEVICE_PARAMS_BYTES],
+            p,
             TIMEOUT_MS,
         ) {
             Ok(0) => {}
@@ -4036,7 +4081,10 @@ pub unsafe extern "C" fn volt_nv_linux_vm_create(
             Err(_) => return -5,
         }
 
-        if encode_subdevice_params(param_buf).is_err() {
+        let Some(p) = param_buf.get_mut(..SUBDEVICE_PARAMS_BYTES) else {
+            return -22;
+        };
+        if encode_subdevice_params(p).is_err() {
             return -22;
         }
         match client.rm_alloc(
@@ -4049,7 +4097,7 @@ pub unsafe extern "C" fn volt_nv_linux_vm_create(
             h_device,
             h_subdev,
             CLASS_SUBDEVICE,
-            &mut param_buf[..SUBDEVICE_PARAMS_BYTES],
+            p,
             TIMEOUT_MS,
         ) {
             Ok(0) => {}
@@ -4060,7 +4108,10 @@ pub unsafe extern "C" fn volt_nv_linux_vm_create(
             Err(_) => return -5,
         }
 
-        if encode_vaspace_params(param_buf).is_err() {
+        let Some(p) = param_buf.get_mut(..VASPACE_PARAMS_BYTES) else {
+            return -22;
+        };
+        if encode_vaspace_params(p).is_err() {
             return -22;
         }
         match client.rm_alloc(
@@ -4073,7 +4124,7 @@ pub unsafe extern "C" fn volt_nv_linux_vm_create(
             h_device,
             h_vaspace,
             CLASS_VASPACE,
-            &mut param_buf[..VASPACE_PARAMS_BYTES],
+            p,
             TIMEOUT_MS,
         ) {
             Ok(0) => {}
@@ -4084,13 +4135,16 @@ pub unsafe extern "C" fn volt_nv_linux_vm_create(
             Err(_) => return -5,
         }
 
+        let Some(p) = param_buf.get_mut(..SERVER_PDES_PARAMS_BYTES) else {
+            return -22;
+        };
         let root = match vas_alloc_server_pdes_v3_tracked(
             hal.bar0(),
             &mut win,
             hal.clock(),
             pool_ref,
             &mut vm.pt_tracker,
-            &mut param_buf[..SERVER_PDES_PARAMS_BYTES],
+            p,
         ) {
             Ok(r) => r,
             Err(_) => return -12,
@@ -4106,7 +4160,7 @@ pub unsafe extern "C" fn volt_nv_linux_vm_create(
             h_client,
             h_vaspace,
             CMD_VASPACE_COPY_SERVER_RESERVED_PDES,
-            &mut param_buf[..SERVER_PDES_PARAMS_BYTES],
+            p,
             TIMEOUT_MS,
         ) {
             Ok((0, _)) => {
@@ -4503,7 +4557,10 @@ pub unsafe extern "C" fn volt_nv_linux_channel_create(
             notifier_dma: ch_buf_dma + 0x3000,
             notifier_size: 0x30,
         };
-        if encode_channel_params_r620(param_buf, &ch_cfg).is_err() {
+        let Some(p) = param_buf.get_mut(..CHANNEL_ALLOC_BYTES_R620) else {
+            return -22;
+        };
+        if encode_channel_params_r620(p, &ch_cfg).is_err() {
             return -22;
         }
         match client.rm_alloc(
@@ -4516,7 +4573,7 @@ pub unsafe extern "C" fn volt_nv_linux_channel_create(
             vm_ref.h_device,
             h_channel,
             CLASS_CHANNEL_GB20X,
-            &mut param_buf[..CHANNEL_ALLOC_BYTES_R620],
+            p,
             TIMEOUT_MS,
         ) {
             Ok(0) => ch_allocated = true,
@@ -4528,7 +4585,10 @@ pub unsafe extern "C" fn volt_nv_linux_channel_create(
         }
 
         // 5. Allocate BLACKWELL_DMA_COPY_B (0xCAB5) under channel.
-        if encode_copy_params(param_buf, ce_index).is_err() {
+        let Some(p) = param_buf.get_mut(..COPY_PARAMS_BYTES) else {
+            return -22;
+        };
+        if encode_copy_params(p, ce_index).is_err() {
             return -22;
         }
         match client.rm_alloc(
@@ -4541,7 +4601,7 @@ pub unsafe extern "C" fn volt_nv_linux_channel_create(
             h_channel,
             h_engine,
             CLASS_COPY_GB20X,
-            &mut param_buf[..COPY_PARAMS_BYTES],
+            p,
             TIMEOUT_MS,
         ) {
             Ok(0) => {}
@@ -4553,9 +4613,12 @@ pub unsafe extern "C" fn volt_nv_linux_channel_create(
         }
 
         // 6. Schedule channel once.
-        param_buf[0] = 1;
-        param_buf[1] = 0;
-        param_buf[2] = 0;
+        let Some(p) = param_buf.get_mut(..SCHEDULE_PARAMS_BYTES) else {
+            return -22;
+        };
+        if let Some(hdr) = p.get_mut(..3) {
+            hdr.copy_from_slice(&[1, 0, 0]);
+        }
         match client.rm_control(
             &mut regs,
             &mut mem,
@@ -4565,7 +4628,7 @@ pub unsafe extern "C" fn volt_nv_linux_channel_create(
             vm_ref.h_client,
             h_channel,
             CMD_GPFIFO_SCHEDULE,
-            &mut param_buf[..SCHEDULE_PARAMS_BYTES],
+            p,
             TIMEOUT_MS,
         ) {
             Ok((0, _)) => {}
@@ -4577,11 +4640,10 @@ pub unsafe extern "C" fn volt_nv_linux_channel_create(
         }
 
         // 7. Write work-submit-token notifier.
-        let _ = write_work_submit_token_notifier(
-            &mut ch_buf[0x3000..0x3030],
-            hal.clock().now_ns(),
-            ch.work_submit_token,
-        );
+        if let Some(notif) = ch_buf.get_mut(0x3000..0x3030) {
+            let _ =
+                write_work_submit_token_notifier(notif, hal.clock().now_ns(), ch.work_submit_token);
+        }
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
         ch.active = 1;
         0
@@ -4755,8 +4817,10 @@ pub unsafe extern "C" fn volt_nv_linux_channel_submit(
     use volt_nv_gsp::vram::*;
     use volt_nv_hw::uapi::{PUSHBUF_FLAG_SYNC_WAIT, SUBMIT_MAX_ENTRIES};
 
+    let Some(doorbell_ring_fn) = doorbell_ring else {
+        return -22;
+    };
     if ops.is_null()
-        || doorbell_ring.is_none()
         || ch_buf_cpu.is_null()
         || ch.is_null()
         || entries.is_null()
@@ -4786,14 +4850,20 @@ pub unsafe extern "C" fn volt_nv_linux_channel_submit(
     let sema_ptr = unsafe { ch_buf_cpu.add(0x1000).cast::<u64>() };
 
     // Exact in-flight ring capacity check (256 GPFIFO entries, 64 fence pushbuffer slots).
-    let need_gp = (num_entries + 1) as u32;
+    let need_gp = num_entries + 1;
     core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
     let mut completed = unsafe { core::ptr::read_volatile(sema_ptr) };
     let in_flight = ch_ref.next_fence.saturating_sub(completed);
     let mut used_gp = 0u32;
     if in_flight < 64 {
         for f in (completed + 1)..=ch_ref.next_fence {
-            used_gp += u32::from(ch_ref.fence_gp_entries[(f as usize) & 63]);
+            used_gp += u32::from(
+                ch_ref
+                    .fence_gp_entries
+                    .get((f as usize) & 63)
+                    .copied()
+                    .unwrap_or(0),
+            );
         }
     } else {
         used_gp = ch_ref.gpfifo_entries;
@@ -4812,8 +4882,15 @@ pub unsafe extern "C" fn volt_nv_linux_channel_submit(
     else {
         return -22;
     };
-    for (i, &w) in fpb_words[..fpb_dwords].iter().enumerate() {
-        ch_buf[fpb_off + i * 4..fpb_off + i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    for (i, &w) in fpb_words
+        .get(..fpb_dwords)
+        .unwrap_or(&[])
+        .iter()
+        .enumerate()
+    {
+        if let Some(dst) = ch_buf.get_mut(fpb_off + i * 4..fpb_off + i * 4 + 4) {
+            dst.copy_from_slice(&w.to_le_bytes());
+        }
     }
 
     let ring_mask = ch_ref.gpfifo_entries - 1; // 256 is power of two
@@ -4822,20 +4899,28 @@ pub unsafe extern "C" fn volt_nv_linux_channel_submit(
         let gp =
             encode_gpfifo_entry_flags(e.gpu_va, e.dwords, (e.flags & PUSHBUF_FLAG_SYNC_WAIT) != 0);
         let off = ((gp_put & ring_mask) as usize) * 8;
-        ch_buf[off..off + 4].copy_from_slice(&gp[0].to_le_bytes());
-        ch_buf[off + 4..off + 8].copy_from_slice(&gp[1].to_le_bytes());
+        if let Some(dst) = ch_buf.get_mut(off..off + 8) {
+            let (lo, hi) = dst.split_at_mut(4);
+            lo.copy_from_slice(&gp[0].to_le_bytes());
+            hi.copy_from_slice(&gp[1].to_le_bytes());
+        }
         gp_put = (gp_put + 1) & ring_mask;
     }
     // Append kernel host fence release with SYNC_WAIT so PBDMA drains user entries first.
     let fgp = encode_gpfifo_entry_flags(fpb_va, fpb_dwords as u32, true);
     let foff = ((gp_put & ring_mask) as usize) * 8;
-    ch_buf[foff..foff + 4].copy_from_slice(&fgp[0].to_le_bytes());
-    ch_buf[foff + 4..foff + 8].copy_from_slice(&fgp[1].to_le_bytes());
+    if let Some(dst) = ch_buf.get_mut(foff..foff + 8) {
+        let (lo, hi) = dst.split_at_mut(4);
+        lo.copy_from_slice(&fgp[0].to_le_bytes());
+        hi.copy_from_slice(&fgp[1].to_le_bytes());
+    }
     gp_put = (gp_put + 1) & ring_mask;
 
     ch_ref.gp_put = gp_put;
     ch_ref.next_fence = fence;
-    ch_ref.fence_gp_entries[slot] = need_gp as u8;
+    if let Some(entry) = ch_ref.fence_gp_entries.get_mut(slot) {
+        *entry = need_gp as u8;
+    }
 
     core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
     let mut win = Bar0VramWindow::new(true);
@@ -4849,8 +4934,7 @@ pub unsafe extern "C" fn volt_nv_linux_channel_submit(
     core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
 
     let t0 = hal.clock().now_ns();
-    // SAFETY: `doorbell_ring` checked `is_some()` above.
-    unsafe { (doorbell_ring.unwrap())(doorbell_ctx, ch_ref.work_submit_token) };
+    unsafe { doorbell_ring_fn(doorbell_ctx, ch_ref.work_submit_token) };
 
     let mut elapsed_us = 0u32;
     let mut ret = 0i32;

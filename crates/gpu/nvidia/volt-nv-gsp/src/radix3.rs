@@ -79,7 +79,10 @@ pub fn build_radix3_contiguous(
     }
 
     // Zero the table area before populating entries.
-    table_buf[..layout.table_bytes()].fill(0);
+    table_buf
+        .get_mut(..layout.table_bytes())
+        .ok_or(Error::BufferTooSmall)?
+        .fill(0);
 
     let l1_off = layout.l1_offset();
     let l2_off = layout.l2_offset();
@@ -87,19 +90,19 @@ pub fn build_radix3_contiguous(
     // Level 0 (root): points to each Level 1 page.
     for i in 0..layout.l1_pages {
         let addr = table_dma_base + (l1_off + i * GSP_PAGE_SIZE) as u64;
-        write_u64_le(table_buf, i * 8, addr);
+        write_u64_le(table_buf, i * 8, addr)?;
     }
 
     // Level 1 (mid): points to each Level 2 page.
     for i in 0..layout.l2_pages {
         let addr = table_dma_base + (l2_off + i * GSP_PAGE_SIZE) as u64;
-        write_u64_le(table_buf, l1_off + i * 8, addr);
+        write_u64_le(table_buf, l1_off + i * 8, addr)?;
     }
 
     // Level 2 (leaf): points to each 4 KiB data page.
     for i in 0..layout.data_pages {
         let addr = data_dma_base + (i * GSP_PAGE_SIZE) as u64;
-        write_u64_le(table_buf, l2_off + i * 8, addr);
+        write_u64_le(table_buf, l2_off + i * 8, addr)?;
     }
 
     Ok(layout)
@@ -123,75 +126,80 @@ pub fn build_radix3_scatter(
         .checked_mul(GSP_PAGE_SIZE)
         .ok_or(Error::OutOfMemory)?;
     let layout = Radix3Layout::compute(data_size)?;
-    if table_buf.len() < layout.table_bytes() {
-        return Err(Error::BufferTooSmall);
-    }
-
-    table_buf[..layout.table_bytes()].fill(0);
+    table_buf
+        .get_mut(..layout.table_bytes())
+        .ok_or(Error::BufferTooSmall)?
+        .fill(0);
 
     let l1_off = layout.l1_offset();
     let l2_off = layout.l2_offset();
 
     for i in 0..layout.l1_pages {
         let addr = table_dma_base + (l1_off + i * GSP_PAGE_SIZE) as u64;
-        write_u64_le(table_buf, i * 8, addr);
+        write_u64_le(table_buf, i * 8, addr)?;
     }
     for i in 0..layout.l2_pages {
         let addr = table_dma_base + (l2_off + i * GSP_PAGE_SIZE) as u64;
-        write_u64_le(table_buf, l1_off + i * 8, addr);
+        write_u64_le(table_buf, l1_off + i * 8, addr)?;
     }
     for (i, &page_dma) in page_dma_addrs.iter().enumerate() {
-        write_u64_le(table_buf, l2_off + i * 8, page_dma);
+        write_u64_le(table_buf, l2_off + i * 8, page_dma)?;
     }
 
     Ok(layout)
 }
 
 #[inline]
-fn write_u64_le(buf: &mut [u8], offset: usize, val: u64) {
-    buf[offset..offset + 8].copy_from_slice(&val.to_le_bytes());
+fn write_u64_le(buf: &mut [u8], offset: usize, val: u64) -> Result<()> {
+    let end = offset.checked_add(8).ok_or(Error::BufferTooSmall)?;
+    buf.get_mut(offset..end)
+        .ok_or(Error::BufferTooSmall)?
+        .copy_from_slice(&val.to_le_bytes());
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use volt_core::ByteView;
 
     #[test]
-    fn radix3_layout_for_63mib_gsp_fw() {
+    fn radix3_layout_for_63mib_gsp_fw() -> Result<()> {
         // Real GB207 gsp-570.144.bin .fwimage is 0x3c99000 = 63,541,248 bytes (15,513 pages).
-        let layout = Radix3Layout::compute(0x03C9_9000).unwrap();
+        let layout = Radix3Layout::compute(0x03C9_9000)?;
         assert_eq!(layout.data_pages, 15_513);
         assert_eq!(layout.l2_pages, 31); // ceil(15513 / 512) = 31
         assert_eq!(layout.l1_pages, 1);
         assert_eq!(layout.l0_pages, 1);
         assert_eq!(layout.total_table_pages, 33);
         assert_eq!(layout.table_bytes(), 33 * 4096);
+        Ok(())
     }
 
     #[test]
-    fn build_radix3_contiguous_entries() {
+    fn build_radix3_contiguous_entries() -> Result<()> {
         // 3 data pages (12 KiB) -> L0=1, L1=1, L2=1 => 3 table pages.
         let mut table = [0u8; 3 * GSP_PAGE_SIZE];
         let table_dma = 0x1_0000_0000u64;
         let data_dma = 0x2_0000_0000u64;
 
-        let layout =
-            build_radix3_contiguous(&mut table, table_dma, data_dma, 3 * GSP_PAGE_SIZE).unwrap();
+        let layout = build_radix3_contiguous(&mut table, table_dma, data_dma, 3 * GSP_PAGE_SIZE)?;
         assert_eq!(layout.total_table_pages, 3);
 
         // L0[0] -> L1 page DMA address
-        let l0_0 = u64::from_le_bytes(table[0..8].try_into().unwrap());
+        let l0_0 = ByteView::new(&table).read_u64_le()?;
         assert_eq!(l0_0, table_dma + GSP_PAGE_SIZE as u64);
 
         // L1[0] -> L2 page DMA address
-        let l1_0 = u64::from_le_bytes(table[GSP_PAGE_SIZE..GSP_PAGE_SIZE + 8].try_into().unwrap());
+        let l1_0 =
+            ByteView::new(table.get(GSP_PAGE_SIZE..).ok_or(Error::UnexpectedEof)?).read_u64_le()?;
         assert_eq!(l1_0, table_dma + 2 * GSP_PAGE_SIZE as u64);
 
         // L2[0..3] -> data page DMA addresses
+        let mut l2 = ByteView::new(table.get(2 * GSP_PAGE_SIZE..).ok_or(Error::UnexpectedEof)?);
         for i in 0..3 {
-            let off = 2 * GSP_PAGE_SIZE + i * 8;
-            let entry = u64::from_le_bytes(table[off..off + 8].try_into().unwrap());
-            assert_eq!(entry, data_dma + (i * GSP_PAGE_SIZE) as u64);
+            assert_eq!(l2.read_u64_le()?, data_dma + (i * GSP_PAGE_SIZE) as u64);
         }
+        Ok(())
     }
 }

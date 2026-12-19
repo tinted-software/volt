@@ -163,11 +163,11 @@ pub fn execute_cpu_sequencer<M: MmioRegion, C: Clock>(
                 }
             }
             SeqCmd::RegStore { addr, index } => {
-                let idx = index as usize;
-                if idx >= header.reg_save_area.len() {
-                    return Err(Error::InvalidEncoding);
-                }
-                header.reg_save_area[idx] = bar0.read32(addr as usize)?;
+                let slot = header
+                    .reg_save_area
+                    .get_mut(index as usize)
+                    .ok_or(Error::InvalidEncoding)?;
+                *slot = bar0.read32(addr as usize)?;
             }
             SeqCmd::CoreReset
             | SeqCmd::CoreStart
@@ -231,41 +231,42 @@ mod tests {
     }
 
     #[test]
-    fn execute_sequencer_write_modify_delay_store() {
+    fn execute_sequencer_write_modify_delay_store() -> Result<()> {
         let mut payload = [0u8; 128];
         let mut w = ByteWriter::new(&mut payload);
         // Header: buffer_size_dwords includes the header itself (13 = 1 + 12),
         // cmd_index = dwords of commands to execute (12):
         //   RegWrite (3) + RegModify (4) + DelayUs (2) + RegStore (3) = 12
-        w.write_u32_le(13).unwrap();
-        w.write_u32_le(12).unwrap();
+        w.write_u32_le(13)?;
+        w.write_u32_le(12)?;
         for _ in 0..8 {
-            w.write_u32_le(0).unwrap();
+            w.write_u32_le(0)?;
         }
         // RegWrite 0x100 = 0x1234_0000
-        w.write_u32_le(0).unwrap();
-        w.write_u32_le(0x100).unwrap();
-        w.write_u32_le(0x1234_0000).unwrap();
+        w.write_u32_le(0)?;
+        w.write_u32_le(0x100)?;
+        w.write_u32_le(0x1234_0000)?;
         // RegModify 0x100 mask=0x0000_00FF val=0x0000_00AB -> 0x1234_00AB
-        w.write_u32_le(1).unwrap();
-        w.write_u32_le(0x100).unwrap();
-        w.write_u32_le(0x0000_00FF).unwrap();
-        w.write_u32_le(0x0000_00AB).unwrap();
+        w.write_u32_le(1)?;
+        w.write_u32_le(0x100)?;
+        w.write_u32_le(0x0000_00FF)?;
+        w.write_u32_le(0x0000_00AB)?;
         // DelayUs 100
-        w.write_u32_le(3).unwrap();
-        w.write_u32_le(100).unwrap();
+        w.write_u32_le(3)?;
+        w.write_u32_le(100)?;
         // RegStore 0x100 -> save_area[2]
-        w.write_u32_le(4).unwrap();
-        w.write_u32_le(0x100).unwrap();
-        w.write_u32_le(2).unwrap();
+        w.write_u32_le(4)?;
+        w.write_u32_le(0x100)?;
+        w.write_u32_le(2)?;
 
         let bar0 = MockBar0 { reg0: Cell::new(0) };
         let clock = MockClock {
             now_ns: Cell::new(0),
         };
-        let hdr = execute_cpu_sequencer(w.as_written(), &bar0, &clock).unwrap();
+        let hdr = execute_cpu_sequencer(w.as_written(), &bar0, &clock)?;
         assert_eq!(bar0.reg0.get(), 0x1234_00AB);
         assert_eq!(hdr.reg_save_area[2], 0x1234_00AB);
         assert_eq!(clock.now_ns.get(), 100_000);
+        Ok(())
     }
 }

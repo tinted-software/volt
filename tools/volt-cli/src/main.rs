@@ -4,9 +4,130 @@
 //! `volt memtest [bytes]` exercises UAPI memory allocation + hardware CE copy
 //! (sysmem -> VRAM -> sysmem) against the live driver.
 
-use std::ffi::c_void;
-use std::os::raw::{c_char, c_int, c_ulong};
+use core::ffi::{c_char, c_int, c_ulong, c_void};
+use core::fmt;
 use volt_nv_hw::uapi::*;
+
+#[derive(Debug)]
+enum CliError {
+    Open {
+        path: String,
+        err: std::io::Error,
+    },
+    Ioctl {
+        req: u32,
+        err: std::io::Error,
+    },
+    SubmitIoctl {
+        req: u32,
+        err: std::io::Error,
+        fence: u64,
+        completed: u64,
+        elapsed_us: u32,
+    },
+    WaitIoctl {
+        req: u32,
+        err: std::io::Error,
+        target: u64,
+        completed: u64,
+        elapsed_us: u32,
+    },
+    Mmap {
+        handle: u32,
+        err: std::io::Error,
+    },
+    CeCopyFailed {
+        dir: &'static str,
+        inner: Box<CliError>,
+        status: u32,
+        elapsed_us: u32,
+        fence: u32,
+    },
+    CeCopyStatus {
+        dir: &'static str,
+        status: u32,
+    },
+    Mismatch {
+        label: &'static str,
+        iter: Option<usize>,
+        dword: usize,
+        got: u32,
+        want: Option<u32>,
+    },
+    BufferTooSmall,
+    InvalidArg(&'static str),
+    UnknownCommand(String),
+}
+
+impl fmt::Display for CliError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Open { path, err } => write!(f, "open {path}: {err}"),
+            Self::Ioctl { req, err } => write!(f, "ioctl 0x{req:08x}: {err}"),
+            Self::SubmitIoctl {
+                req,
+                err,
+                fence,
+                completed,
+                elapsed_us,
+            } => write!(
+                f,
+                "ioctl 0x{req:08x}: {err} (fence={fence} completed={completed} elapsed={elapsed_us}us)"
+            ),
+            Self::WaitIoctl {
+                req,
+                err,
+                target,
+                completed,
+                elapsed_us,
+            } => write!(
+                f,
+                "ioctl 0x{req:08x}: {err} (target={target} completed={completed} elapsed={elapsed_us}us)"
+            ),
+            Self::Mmap { handle, err } => write!(f, "mmap handle {handle}: {err}"),
+            Self::CeCopyFailed {
+                dir,
+                inner,
+                status,
+                elapsed_us,
+                fence,
+            } => write!(
+                f,
+                "CE {dir} {inner} (status=0x{status:x} elapsed={elapsed_us}us fence=0x{fence:08x})"
+            ),
+            Self::CeCopyStatus { dir, status } => write!(f, "CE {dir} status=0x{status:x}"),
+            Self::Mismatch {
+                label,
+                iter: Some(iter),
+                dword,
+                got,
+                want: Some(want),
+            } => write!(
+                f,
+                "iter {iter} {label} mismatch at dword {dword}: got 0x{got:08x} want 0x{want:08x}"
+            ),
+            Self::Mismatch {
+                label,
+                iter: None,
+                dword,
+                got,
+                want: Some(want),
+            } => write!(
+                f,
+                "{label} mismatch at dword {dword}: got 0x{got:08x} want 0x{want:08x}"
+            ),
+            Self::Mismatch {
+                label, dword, got, ..
+            } => write!(f, "{label} mismatch at dword {dword}: got 0x{got:08x}"),
+            Self::BufferTooSmall => f.write_str("pushbuffer slice too small"),
+            Self::InvalidArg(msg) => f.write_str(msg),
+            Self::UnknownCommand(cmd) => write!(
+                f,
+                "unknown command '{cmd}' (expected info|telemetry|memtest|chantest)"
+            ),
+        }
+    }
+}
 
 unsafe extern "C" {
     fn open(path: *const c_char, flags: c_int, ...) -> c_int;
@@ -33,42 +154,47 @@ struct Dev {
 }
 
 impl Dev {
-    fn open(path: &str) -> Result<Self, String> {
+    fn open(path: &str) -> Result<Self, CliError> {
         let mut cpath = path.as_bytes().to_vec();
         cpath.push(0);
         let fd = unsafe { open(cpath.as_ptr().cast::<c_char>(), O_RDWR) };
         if fd < 0 {
-            return Err(format!("open {path}: {}", std::io::Error::last_os_error()));
+            return Err(CliError::Open {
+                path: path.to_owned(),
+                err: std::io::Error::last_os_error(),
+            });
         }
         Ok(Self { fd })
     }
 
-    fn ioctl(&self, req: u32, arg: *mut c_void) -> Result<(), String> {
+    fn ioctl(&self, req: u32, arg: *mut c_void) -> Result<(), CliError> {
         let ret = unsafe { ioctl(self.fd, req as c_ulong, arg) };
         if ret != 0 {
-            return Err(format!(
-                "ioctl 0x{req:08x}: {}",
-                std::io::Error::last_os_error()
-            ));
+            return Err(CliError::Ioctl {
+                req,
+                err: std::io::Error::last_os_error(),
+            });
         }
         Ok(())
     }
 
-    fn query(&self) -> Result<QueryDevice, String> {
-        let mut q = QueryDevice::default();
-        q.uapi_major = VOLT_NV_UAPI_MAJOR;
-        q.uapi_minor = VOLT_NV_UAPI_MINOR;
+    fn query(&self) -> Result<QueryDevice, CliError> {
+        let mut q = QueryDevice {
+            uapi_major: VOLT_NV_UAPI_MAJOR,
+            uapi_minor: VOLT_NV_UAPI_MINOR,
+            ..QueryDevice::default()
+        };
         self.ioctl(VOLT_NV_IOCTL_QUERY_DEVICE, &mut q as *mut _ as *mut c_void)?;
         Ok(q)
     }
 
-    fn telemetry(&self) -> Result<Telemetry, String> {
+    fn telemetry(&self) -> Result<Telemetry, CliError> {
         let mut t = Telemetry::default();
         self.ioctl(VOLT_NV_IOCTL_TELEMETRY, &mut t as *mut _ as *mut c_void)?;
         Ok(t)
     }
 
-    fn alloc(&self, flags: u32, size: u64) -> Result<MemAlloc, String> {
+    fn alloc(&self, flags: u32, size: u64) -> Result<MemAlloc, CliError> {
         let mut a = MemAlloc {
             flags,
             size,
@@ -79,7 +205,7 @@ impl Dev {
         Ok(a)
     }
 
-    fn free(&self, handle: u32) -> Result<(), String> {
+    fn free(&self, handle: u32) -> Result<(), CliError> {
         let mut f = MemFree {
             handle,
             ..MemFree::default()
@@ -87,15 +213,15 @@ impl Dev {
         self.ioctl(VOLT_NV_IOCTL_MEM_FREE, &mut f as *mut _ as *mut c_void)
     }
 
-    fn ce_copy(&self, c: &mut CeCopy) -> Result<(), String> {
+    fn ce_copy(&self, c: &mut CeCopy) -> Result<(), CliError> {
         self.ioctl(VOLT_NV_IOCTL_CE_COPY, c as *mut _ as *mut c_void)
     }
 
-    fn vm_bind(&self, b: &mut VmBind) -> Result<(), String> {
+    fn vm_bind(&self, b: &mut VmBind) -> Result<(), CliError> {
         self.ioctl(VOLT_NV_IOCTL_VM_BIND, b as *mut _ as *mut c_void)
     }
 
-    fn channel_create(&self, engine_type: u32) -> Result<ChannelCreate, String> {
+    fn channel_create(&self, engine_type: u32) -> Result<ChannelCreate, CliError> {
         let mut c = ChannelCreate {
             engine_type,
             ..ChannelCreate::default()
@@ -107,7 +233,7 @@ impl Dev {
         Ok(c)
     }
 
-    fn channel_destroy(&self, channel_id: u32) -> Result<(), String> {
+    fn channel_destroy(&self, channel_id: u32) -> Result<(), CliError> {
         let mut d = ChannelDestroy {
             channel_id,
             ..ChannelDestroy::default()
@@ -124,7 +250,7 @@ impl Dev {
         entries: &[PushbufEntry],
         flags: u32,
         timeout_ms: u32,
-    ) -> Result<Submit, String> {
+    ) -> Result<Submit, CliError> {
         let mut s = Submit {
             channel_id,
             flags,
@@ -133,37 +259,45 @@ impl Dev {
             entries_ptr: entries.as_ptr() as u64,
             ..Submit::default()
         };
-        self.ioctl(VOLT_NV_IOCTL_SUBMIT, &mut s as *mut _ as *mut c_void)
-            .map_err(|e| {
-                format!(
-                    "{e} (fence={} completed={} elapsed={}us)",
-                    s.fence, s.completed_fence, s.elapsed_us
-                )
-            })?;
+        if let Err(CliError::Ioctl { req, err }) =
+            self.ioctl(VOLT_NV_IOCTL_SUBMIT, &mut s as *mut _ as *mut c_void)
+        {
+            return Err(CliError::SubmitIoctl {
+                req,
+                err,
+                fence: s.fence,
+                completed: s.completed_fence,
+                elapsed_us: s.elapsed_us,
+            });
+        }
         Ok(s)
     }
 
-    fn wait(&self, channel_id: u32, fence: u64, timeout_ms: u32) -> Result<Wait, String> {
+    fn wait(&self, channel_id: u32, fence: u64, timeout_ms: u32) -> Result<Wait, CliError> {
         let mut w = Wait {
             channel_id,
             timeout_ms,
             fence,
             ..Wait::default()
         };
-        self.ioctl(VOLT_NV_IOCTL_WAIT, &mut w as *mut _ as *mut c_void)
-            .map_err(|e| {
-                format!(
-                    "{e} (target={} completed={} elapsed={}us)",
-                    w.fence, w.completed_fence, w.elapsed_us
-                )
-            })?;
+        if let Err(CliError::Ioctl { req, err }) =
+            self.ioctl(VOLT_NV_IOCTL_WAIT, &mut w as *mut _ as *mut c_void)
+        {
+            return Err(CliError::WaitIoctl {
+                req,
+                err,
+                target: w.fence,
+                completed: w.completed_fence,
+                elapsed_us: w.elapsed_us,
+            });
+        }
         Ok(w)
     }
 
-    fn mmap(&self, alloc: &MemAlloc) -> Result<*mut u8, String> {
+    fn mmap(&self, alloc: &MemAlloc) -> Result<*mut u8, CliError> {
         let ptr = unsafe {
             mmap(
-                std::ptr::null_mut(),
+                core::ptr::null_mut(),
                 alloc.size as usize,
                 PROT_READ | PROT_WRITE,
                 MAP_SHARED,
@@ -172,11 +306,10 @@ impl Dev {
             )
         };
         if ptr == usize::MAX as *mut c_void || ptr.is_null() {
-            return Err(format!(
-                "mmap handle {}: {}",
-                alloc.handle,
-                std::io::Error::last_os_error()
-            ));
+            return Err(CliError::Mmap {
+                handle: alloc.handle,
+                err: std::io::Error::last_os_error(),
+            });
         }
         Ok(ptr as *mut u8)
     }
@@ -213,9 +346,12 @@ fn print_telemetry(t: &Telemetry) {
         println!("  P-state: {}", t.pstate);
     }
     if t.valid_mask & TELEM_VALID_TEMP != 0 {
+        let sign = if t.temp_millic < 0 { "-" } else { "" };
+        let abs_mc = t.temp_millic.unsigned_abs();
         println!(
-            "  GPU temp: {:.1} C ({} mC)",
-            t.temp_millic as f64 / 1000.0,
+            "  GPU temp: {sign}{}.{} C ({} mC)",
+            abs_mc / 1000,
+            (abs_mc % 1000) / 100,
             t.temp_millic
         );
     }
@@ -231,12 +367,12 @@ fn pattern(i: u32) -> u32 {
     0xA500_0000 ^ i.wrapping_mul(0x0101_0101)
 }
 
-fn memtest(dev: &Dev, size: usize) -> Result<(), String> {
+fn memtest(dev: &Dev, size: usize) -> Result<(), CliError> {
     let size_u64 = size as u64;
     let sys = dev.alloc(MEM_FLAG_SYSMEM, size_u64)?;
     let vram = dev.alloc(MEM_FLAG_VRAM, size_u64)?;
     let sys2 = dev.alloc(MEM_FLAG_SYSMEM, size_u64)?;
-    let result = (|| {
+    (|| {
         let p_sys = dev.mmap(&sys)?;
         let p_vram = dev.mmap(&vram)?;
         let p_sys2 = dev.mmap(&sys2)?;
@@ -250,15 +386,15 @@ fn memtest(dev: &Dev, size: usize) -> Result<(), String> {
             let _ = dev.free(vram.handle);
             let _ = dev.free(sys2.handle);
         };
-        let run = (|| -> Result<(), String> {
+        let run = (|| -> Result<(), CliError> {
             unsafe {
                 for i in 0..size / 4 {
                     (p_sys as *mut u32)
                         .add(i)
                         .write_unaligned(pattern(i as u32));
                 }
-                std::ptr::write_bytes(p_vram, 0, size);
-                std::ptr::write_bytes(p_sys2, 0, size);
+                core::ptr::write_bytes(p_vram, 0, size);
+                core::ptr::write_bytes(p_sys2, 0, size);
             }
             let mut c = CeCopy {
                 src_handle: sys.handle,
@@ -268,13 +404,19 @@ fn memtest(dev: &Dev, size: usize) -> Result<(), String> {
                 ..CeCopy::default()
             };
             if let Err(e) = dev.ce_copy(&mut c) {
-                return Err(format!(
-                    "CE sysmem->VRAM {e} (status=0x{:x} elapsed={}us fence=0x{:08x})",
-                    c.status, c.elapsed_us, c.fence_value
-                ));
+                return Err(CliError::CeCopyFailed {
+                    dir: "sysmem->VRAM",
+                    inner: Box::new(e),
+                    status: c.status,
+                    elapsed_us: c.elapsed_us,
+                    fence: c.fence_value,
+                });
             }
             if c.status != 0 {
-                return Err(format!("CE sysmem->VRAM status=0x{:x}", c.status));
+                return Err(CliError::CeCopyStatus {
+                    dir: "sysmem->VRAM",
+                    status: c.status,
+                });
             }
             println!(
                 "CE sysmem->VRAM: handle {} -> {} (dma 0x{:x}), {} us",
@@ -283,7 +425,13 @@ fn memtest(dev: &Dev, size: usize) -> Result<(), String> {
             for i in 0..size / 4 {
                 let got = unsafe { (p_vram as *const u32).add(i).read_unaligned() };
                 if got != pattern(i as u32) {
-                    return Err(format!("VRAM mismatch at dword {i}: got 0x{got:08x}"));
+                    return Err(CliError::Mismatch {
+                        label: "VRAM",
+                        iter: None,
+                        dword: i,
+                        got,
+                        want: None,
+                    });
                 }
             }
             let mut c2 = CeCopy {
@@ -294,13 +442,19 @@ fn memtest(dev: &Dev, size: usize) -> Result<(), String> {
                 ..CeCopy::default()
             };
             if let Err(e) = dev.ce_copy(&mut c2) {
-                return Err(format!(
-                    "CE VRAM->sysmem {e} (status=0x{:x} elapsed={}us fence=0x{:08x})",
-                    c2.status, c2.elapsed_us, c2.fence_value
-                ));
+                return Err(CliError::CeCopyFailed {
+                    dir: "VRAM->sysmem",
+                    inner: Box::new(e),
+                    status: c2.status,
+                    elapsed_us: c2.elapsed_us,
+                    fence: c2.fence_value,
+                });
             }
             if c2.status != 0 {
-                return Err(format!("CE VRAM->sysmem status=0x{:x}", c2.status));
+                return Err(CliError::CeCopyStatus {
+                    dir: "VRAM->sysmem",
+                    status: c2.status,
+                });
             }
             println!(
                 "CE VRAM->sysmem: handle {} -> {} (dma 0x{:x}), {} us",
@@ -309,15 +463,20 @@ fn memtest(dev: &Dev, size: usize) -> Result<(), String> {
             for i in 0..size / 4 {
                 let got = unsafe { (p_sys2 as *const u32).add(i).read_unaligned() };
                 if got != pattern(i as u32) {
-                    return Err(format!("sysmem2 mismatch at dword {i}: got 0x{got:08x}"));
+                    return Err(CliError::Mismatch {
+                        label: "sysmem2",
+                        iter: None,
+                        dword: i,
+                        got,
+                        want: None,
+                    });
                 }
             }
             Ok(())
         })();
         cleanup(dev, [p_sys, p_vram, p_sys2]);
         run
-    })();
-    result
+    })()
 }
 
 fn method_inc(subch: u32, method_byte_addr: u32, count: u32) -> u32 {
@@ -336,29 +495,33 @@ fn write_ce_copy_pb(
     dst_va: u64,
     len_bytes: u32,
     bind_object: bool,
-) -> usize {
-    let mut n = 0;
+) -> Result<usize, CliError> {
+    let mut n = 0usize;
+    let mut push = |words: &[u32]| -> Result<(), CliError> {
+        let end = n + words.len();
+        let dst = dst_words.get_mut(n..end).ok_or(CliError::BufferTooSmall)?;
+        dst.copy_from_slice(words);
+        n = end;
+        Ok(())
+    };
     if bind_object {
-        dst_words[n] = method_inc(subch, 0x0000, 1);
-        dst_words[n + 1] = engine_class;
-        n += 2;
+        push(&[method_inc(subch, 0x0000, 1), engine_class])?;
     }
-    dst_words[n] = method_inc(subch, 0x0400, 4); // OFFSET_IN_UPPER/LOWER, OFFSET_OUT_UPPER/LOWER
-    dst_words[n + 1] = (src_va >> 32) as u32;
-    dst_words[n + 2] = src_va as u32;
-    dst_words[n + 3] = (dst_va >> 32) as u32;
-    dst_words[n + 4] = dst_va as u32;
-    n += 5;
-    dst_words[n] = method_inc(subch, 0x0418, 1); // LINE_LENGTH_IN
-    dst_words[n + 1] = len_bytes;
-    n += 2;
-    dst_words[n] = method_inc(subch, 0x0300, 1); // LAUNCH_DMA: non-pipelined | flush | src_pitch | dst_pitch
-    dst_words[n + 1] = 2 | (1 << 2) | (1 << 7) | (1 << 8);
-    n += 2;
-    n
+    push(&[
+        method_inc(subch, 0x0400, 4), // OFFSET_IN_UPPER/LOWER, OFFSET_OUT_UPPER/LOWER
+        (src_va >> 32) as u32,
+        src_va as u32,
+        (dst_va >> 32) as u32,
+        dst_va as u32,
+        method_inc(subch, 0x0418, 1), // LINE_LENGTH_IN
+        len_bytes,
+        method_inc(subch, 0x0300, 1), // LAUNCH_DMA: non-pipelined | flush | src_pitch | dst_pitch
+        2 | (1 << 2) | (1 << 7) | (1 << 8),
+    ])?;
+    Ok(n)
 }
 
-fn chantest(dev: &Dev, size: usize, iters: usize) -> Result<(), String> {
+fn chantest(dev: &Dev, size: usize, iters: usize) -> Result<(), CliError> {
     let aligned_size = (size + 4095) & !4095;
     let pb_alloc = dev.alloc(MEM_FLAG_SYSMEM, 4096)?;
     let src_alloc = dev.alloc(MEM_FLAG_SYSMEM, aligned_size as u64)?;
@@ -376,7 +539,7 @@ fn chantest(dev: &Dev, size: usize, iters: usize) -> Result<(), String> {
     const DST_VA: u64 = 0x0000_0010_2000_0000;
 
     let mut ch_id = 0u32;
-    let run = (|| -> Result<(), String> {
+    let run = (|| -> Result<(), CliError> {
         for &(handle, va, sz) in &[
             (pb_alloc.handle, PB_VA, 4096u64),
             (src_alloc.handle, SRC_VA, aligned_size as u64),
@@ -403,25 +566,25 @@ fn chantest(dev: &Dev, size: usize, iters: usize) -> Result<(), String> {
         // Build two userspace pushbuffer segments inside PB_VA:
         //   slot 0 (+0x000): H2D (SRC_VA -> VRAM_VA)
         //   slot 1 (+0x100): D2H (VRAM_VA -> DST_VA)
-        let pb_slice = unsafe { std::slice::from_raw_parts_mut(p_pb as *mut u32, 1024) };
+        let pb_slice = unsafe { core::slice::from_raw_parts_mut(p_pb as *mut u32, 1024) };
         let h2d_dw = write_ce_copy_pb(
-            &mut pb_slice[0..64],
+            pb_slice.get_mut(0..64).ok_or(CliError::BufferTooSmall)?,
             ch.subchannel,
             ch.engine_class,
             SRC_VA,
             VRAM_VA,
             size as u32,
             true,
-        );
+        )?;
         let d2h_dw = write_ce_copy_pb(
-            &mut pb_slice[64..128],
+            pb_slice.get_mut(64..128).ok_or(CliError::BufferTooSmall)?,
             ch.subchannel,
             ch.engine_class,
             VRAM_VA,
             DST_VA,
             size as u32,
             false,
-        );
+        )?;
         let e_h2d = PushbufEntry {
             gpu_va: PB_VA,
             dwords: h2d_dw as u32,
@@ -440,8 +603,8 @@ fn chantest(dev: &Dev, size: usize, iters: usize) -> Result<(), String> {
                     .add(i)
                     .write_unaligned(pattern(i as u32));
             }
-            std::ptr::write_bytes(p_vram, 0, size);
-            std::ptr::write_bytes(p_dst, 0, size);
+            core::ptr::write_bytes(p_vram, 0, size);
+            core::ptr::write_bytes(p_dst, 0, size);
         }
         let s1 = dev.submit(ch_id, &[e_h2d], 0, 0)?;
         let s2 = dev.submit(ch_id, &[e_d2h], 0, 0)?;
@@ -450,9 +613,13 @@ fn chantest(dev: &Dev, size: usize, iters: usize) -> Result<(), String> {
             let got = unsafe { (p_dst as *const u32).add(i).read_unaligned() };
             let want = pattern(i as u32);
             if got != want {
-                return Err(format!(
-                    "async roundtrip mismatch at dword {i}: got 0x{got:08x} want 0x{want:08x}"
-                ));
+                return Err(CliError::Mismatch {
+                    label: "async roundtrip",
+                    iter: None,
+                    dword: i,
+                    got,
+                    want: Some(want),
+                });
             }
         }
         println!(
@@ -471,7 +638,7 @@ fn chantest(dev: &Dev, size: usize, iters: usize) -> Result<(), String> {
                         .add(i)
                         .write_unaligned(pattern(i as u32) ^ seed);
                 }
-                std::ptr::write_bytes(p_dst, 0, size);
+                core::ptr::write_bytes(p_dst, 0, size);
             }
             let sub = dev.submit(ch_id, &[e_h2d, e_d2h], SUBMIT_FLAG_SYNC, 5000)?;
             total_hw_us += u64::from(sub.elapsed_us);
@@ -479,16 +646,23 @@ fn chantest(dev: &Dev, size: usize, iters: usize) -> Result<(), String> {
                 let got = unsafe { (p_dst as *const u32).add(i).read_unaligned() };
                 let want = pattern(i as u32) ^ seed;
                 if got != want {
-                    return Err(format!(
-                        "iter {iter} mismatch at dword {i}: got 0x{got:08x} want 0x{want:08x}"
-                    ));
+                    return Err(CliError::Mismatch {
+                        label: "roundtrip",
+                        iter: Some(iter),
+                        dword: i,
+                        got,
+                        want: Some(want),
+                    });
                 }
             }
         }
         let wall_us = t0.elapsed().as_micros();
+        let denom = iters.max(1) as u64;
+        let avg_tenths = (total_hw_us * 10 + denom / 2) / denom;
         println!(
-            "Persistent loop ({iters}x {size} B H2D+D2H): avg hw={:.1} us/roundtrip, total wall={} us (PASS)",
-            total_hw_us as f64 / iters.max(1) as f64,
+            "Persistent loop ({iters}x {size} B H2D+D2H): avg hw={}.{} us/roundtrip, total wall={} us (PASS)",
+            avg_tenths / 10,
+            avg_tenths % 10,
             wall_us
         );
 
@@ -548,7 +722,7 @@ fn main() {
             std::process::exit(1);
         }
     };
-    let result: Result<(), String> = (|| match cmd {
+    let result: Result<(), CliError> = (|| match cmd {
         "info" => {
             let q = dev.query()?;
             print_query(&q);
@@ -562,7 +736,7 @@ fn main() {
         "memtest" => {
             let size: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(4096);
             if size == 0 || size > 64 * 1024 {
-                return Err("memtest size must be 1..=65536".into());
+                return Err(CliError::InvalidArg("memtest size must be 1..=65536"));
             }
             let q = dev.query()?;
             print_query(&q);
@@ -574,7 +748,9 @@ fn main() {
             let size: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(65536);
             let iters: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(16);
             if size == 0 || (size & 3) != 0 || size > (16 << 20) || iters == 0 {
-                return Err("chantest size must be 4..=16MiB (4-byte aligned), iters >= 1".into());
+                return Err(CliError::InvalidArg(
+                    "chantest size must be 4..=16MiB (4-byte aligned), iters >= 1",
+                ));
             }
             let q = dev.query()?;
             print_query(&q);
@@ -582,9 +758,7 @@ fn main() {
             println!("chantest: PASS (persistent VM_BIND + channel submit/wait + unmap/teardown)");
             Ok(())
         }
-        other => Err(format!(
-            "unknown command '{other}' (expected info|telemetry|memtest|chantest)"
-        )),
+        other => Err(CliError::UnknownCommand(other.to_owned())),
     })();
     if let Err(e) = result {
         eprintln!("volt: {e}");

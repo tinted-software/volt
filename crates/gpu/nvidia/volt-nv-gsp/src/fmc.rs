@@ -331,18 +331,18 @@ fn write_bcr_addr<M: MmioRegion>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use volt_core::ByteView;
 
     #[test]
-    fn fmc_boot_params_size_and_encode() {
+    fn fmc_boot_params_size_and_encode() -> Result<()> {
         let params = GspFmcBootParams::new_cold_boot(0x1_0000_0000, 224, 0x2_0000_0000);
         let mut buf = [0u8; GspFmcBootParams::SIZE];
         let mut w = ByteWriter::new(&mut buf);
-        params.encode(&mut w).unwrap();
+        params.encode(&mut w)?;
         assert_eq!(w.written(), 256);
-        assert_eq!(
-            u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]),
-            GSP_FMC_BOOT_PARAMS_MAGIC
-        );
-        assert_eq!(u16::from_le_bytes([buf[4], buf[5]]), 256);
+        let mut v = ByteView::new(&buf);
+        assert_eq!(v.read_u32_le()?, GSP_FMC_BOOT_PARAMS_MAGIC);
+        assert_eq!(v.read_u16_le()?, 256);
+        Ok(())
     }
 }

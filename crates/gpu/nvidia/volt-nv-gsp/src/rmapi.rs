@@ -65,35 +65,31 @@ pub mod ctrl {
 }
 
 #[inline]
-const fn rd32_le(buf: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+fn rd32_le(buf: &[u8], off: usize) -> u32 {
+    buf.get(off..off + 4)
+        .and_then(|s| <[u8; 4]>::try_from(s).ok())
+        .map(u32::from_le_bytes)
+        .unwrap_or(0)
 }
 
 #[inline]
 fn wr32_le(buf: &mut [u8], off: usize, v: u32) {
-    let b = v.to_le_bytes();
-    buf[off] = b[0];
-    buf[off + 1] = b[1];
-    buf[off + 2] = b[2];
-    buf[off + 3] = b[3];
+    if let Some(dst) = buf.get_mut(off..off + 4) {
+        dst.copy_from_slice(&v.to_le_bytes());
+    }
 }
 
 #[inline]
 fn copy_bytes(dst: &mut [u8], src: &[u8]) {
-    let n = dst.len().min(src.len());
-    let mut i = 0;
-    while i < n {
-        dst[i] = src[i];
-        i += 1;
+    for (d, &s) in dst.iter_mut().zip(src.iter()) {
+        *d = s;
     }
 }
 
 #[inline]
 fn zero_bytes(dst: &mut [u8]) {
-    let mut i = 0;
-    while i < dst.len() {
-        dst[i] = core::hint::black_box(0);
-        i += 1;
+    for b in dst.iter_mut() {
+        *b = core::hint::black_box(0);
     }
 }
 
@@ -145,10 +141,16 @@ impl GspRmClient {
         let hdr = GspRpcHeader::new(function, seq, tx_len);
         let rpc_off = ELEM_HDR_BYTES;
         let data_off = rpc_off + GspRpcHeader::SIZE;
-        hdr.encode(&mut ByteWriter::new(&mut staging[rpc_off..data_off]))?;
+        hdr.encode(&mut ByteWriter::new(
+            staging
+                .get_mut(rpc_off..data_off)
+                .ok_or(Error::BufferTooSmall)?,
+        ))?;
         copy_bytes(
-            &mut staging[data_off..data_off + tx_len],
-            &payload_buf[..tx_len],
+            staging
+                .get_mut(data_off..data_off + tx_len)
+                .ok_or(Error::BufferTooSmall)?,
+            payload_buf.get(..tx_len).ok_or(Error::BufferTooSmall)?,
         );
 
         let deadline = clock
@@ -186,9 +188,10 @@ impl GspRmClient {
                     if elem_payload.len() < GspRpcHeader::SIZE {
                         continue;
                     }
-                    let Ok(reply_hdr) = GspRpcHeader::decode(&mut ByteView::new(
-                        &elem_payload[..GspRpcHeader::SIZE],
-                    )) else {
+                    let Some(hdr_slice) = elem_payload.get(..GspRpcHeader::SIZE) else {
+                        continue;
+                    };
+                    let Ok(reply_hdr) = GspRpcHeader::decode(&mut ByteView::new(hdr_slice)) else {
                         continue;
                     };
                     if reply_hdr.rpc_function != function as u32 || reply_hdr.sequence != seq {
@@ -197,10 +200,12 @@ impl GspRmClient {
                     let reply_total = (reply_hdr.length as usize).min(elem_payload.len());
                     let reply_len = reply_total.saturating_sub(GspRpcHeader::SIZE);
                     let copy_len = reply_len.min(payload_buf.len());
-                    copy_bytes(
-                        &mut payload_buf[..copy_len],
-                        &elem_payload[GspRpcHeader::SIZE..GspRpcHeader::SIZE + copy_len],
-                    );
+                    if let (Some(dst), Some(src)) = (
+                        payload_buf.get_mut(..copy_len),
+                        elem_payload.get(GspRpcHeader::SIZE..GspRpcHeader::SIZE + copy_len),
+                    ) {
+                        copy_bytes(dst, src);
+                    }
                     return Ok((reply_hdr.rpc_result, reply_len));
                 }
                 Ok(ReceivedStatus::Empty | ReceivedStatus::Incomplete) => {
@@ -256,9 +261,16 @@ impl GspRmClient {
             reserved0: 0,
         };
         ctrl_hdr.encode(&mut ByteWriter::new(
-            &mut rpc_scratch[..RmControlHeader::SIZE],
+            rpc_scratch
+                .get_mut(..RmControlHeader::SIZE)
+                .ok_or(Error::BufferTooSmall)?,
         ))?;
-        copy_bytes(&mut rpc_scratch[RmControlHeader::SIZE..tx_len], params);
+        copy_bytes(
+            rpc_scratch
+                .get_mut(RmControlHeader::SIZE..tx_len)
+                .ok_or(Error::BufferTooSmall)?,
+            params,
+        );
 
         let (rpc_res, reply_len) = self.rpc_call(
             regs,
@@ -276,13 +288,18 @@ impl GspRmClient {
         if reply_len < RmControlHeader::SIZE {
             return Err(Error::InvalidEncoding);
         }
-        let reply_hdr =
-            RmControlHeader::decode(&mut ByteView::new(&rpc_scratch[..RmControlHeader::SIZE]))?;
+        let reply_hdr = RmControlHeader::decode(&mut ByteView::new(
+            rpc_scratch
+                .get(..RmControlHeader::SIZE)
+                .ok_or(Error::BufferTooSmall)?,
+        ))?;
         let avail = reply_len.saturating_sub(RmControlHeader::SIZE);
         let copied = if reply_hdr.status == 0 && !params.is_empty() && avail >= params.len() {
             copy_bytes(
                 params,
-                &rpc_scratch[RmControlHeader::SIZE..RmControlHeader::SIZE + params.len()],
+                rpc_scratch
+                    .get(RmControlHeader::SIZE..RmControlHeader::SIZE + params.len())
+                    .ok_or(Error::BufferTooSmall)?,
             );
             params.len()
         } else {
@@ -324,9 +341,16 @@ impl GspRmClient {
             reserved: [0; 4],
         };
         alloc_hdr.encode(&mut ByteWriter::new(
-            &mut rpc_scratch[..RmAllocHeader::SIZE],
+            rpc_scratch
+                .get_mut(..RmAllocHeader::SIZE)
+                .ok_or(Error::BufferTooSmall)?,
         ))?;
-        copy_bytes(&mut rpc_scratch[RmAllocHeader::SIZE..tx_len], params);
+        copy_bytes(
+            rpc_scratch
+                .get_mut(RmAllocHeader::SIZE..tx_len)
+                .ok_or(Error::BufferTooSmall)?,
+            params,
+        );
 
         let (rpc_res, reply_len) = self.rpc_call(
             regs,
@@ -344,13 +368,18 @@ impl GspRmClient {
         if reply_len < RmAllocHeader::SIZE {
             return Err(Error::InvalidEncoding);
         }
-        let reply_hdr =
-            RmAllocHeader::decode(&mut ByteView::new(&rpc_scratch[..RmAllocHeader::SIZE]))?;
+        let reply_hdr = RmAllocHeader::decode(&mut ByteView::new(
+            rpc_scratch
+                .get(..RmAllocHeader::SIZE)
+                .ok_or(Error::BufferTooSmall)?,
+        ))?;
         let avail = reply_len.saturating_sub(RmAllocHeader::SIZE);
         if reply_hdr.status == 0 && !params.is_empty() && avail >= params.len() {
             copy_bytes(
                 params,
-                &rpc_scratch[RmAllocHeader::SIZE..RmAllocHeader::SIZE + params.len()],
+                rpc_scratch
+                    .get(RmAllocHeader::SIZE..RmAllocHeader::SIZE + params.len())
+                    .ok_or(Error::BufferTooSmall)?,
             );
         }
         Ok(reply_hdr.status)
@@ -430,23 +459,13 @@ pub fn decode_fifo_device_info_page(
         return Err(Error::BufferTooSmall);
     }
     let num = (rd32_le(buf, 4) as usize).min(ctrl::FIFO_DEVICE_INFO_MAX_ENTRIES);
-    let b_more = buf[8] != 0;
+    let b_more = buf.get(8).copied().unwrap_or(0) != 0;
     let mut written = 0usize;
     for i in 0..num {
-        if start + written >= out.len() {
+        let Some(slot) = out.get_mut(start + written) else {
             break;
-        }
+        };
         let e = ctrl::FIFO_DEVICE_INFO_ENTRIES_OFF + i * ctrl::FIFO_DEVICE_INFO_ENTRY_BYTES;
-        // `engineData[18]` at +0..+72 (`engine_info.h`):
-        //   [2]  = RM_ENGINE_TYPE
-        //   [3]  = RUNLIST
-        //   [10] = INSTANCE_ID
-        //   [11] = RUNLIST_PRI_BASE
-        //   [12] = IS_HOST_DRIVEN_ENGINE
-        //   [13] = RUNLIST_ENGINE_ID
-        //   [14] = CHRAM_PRI_BASE
-        // Tail (108 B entry): pbdmaIds[2] @ +72, pbdmaFaultIds[2] @ +80,
-        //   numPbdmas @ +88, engineName[16] @ +92.
         let mut entry = FifoEngineEntry {
             rm_engine_type: rd32_le(buf, e + 2 * 4),
             runlist: rd32_le(buf, e + 3 * 4),
@@ -457,9 +476,14 @@ pub fn decode_fifo_device_info_page(
             num_pbdmas: rd32_le(buf, e + 88),
             engine_name: [0; 16],
         };
-        copy_bytes(&mut entry.engine_name, &buf[e + 92..e + 108]);
-        entry.engine_name[15] = 0;
-        out[start + written] = entry;
+        copy_bytes(
+            &mut entry.engine_name,
+            buf.get(e + 92..e + 108).unwrap_or(&[]),
+        );
+        if let Some(last) = entry.engine_name.last_mut() {
+            *last = 0;
+        }
+        *slot = entry;
         written += 1;
     }
     Ok((written, b_more))
@@ -530,8 +554,8 @@ pub fn decode_display_static_info(buf: &[u8]) -> Result<DisplayStaticInfo> {
         i2c_port: rd32_le(buf, 0x0C),
         internal_disp_active_mask: rd32_le(buf, 0x10),
         edp_mask: rd32_le(buf, 0x14),
-        external_mux_supported: buf[0x18],
-        internal_mux_supported: buf[0x19],
+        external_mux_supported: buf.get(0x18).copied().unwrap_or(0),
+        internal_mux_supported: buf.get(0x19).copied().unwrap_or(0),
         num_disp_channels: rd32_le(buf, 0x1C),
         _pad: [0; 2],
     })
@@ -552,10 +576,10 @@ pub const fn decode_current_pstate(mask: u32) -> Option<u32> {
 /// 0. `GET_INFO_SENSORS_AVAILABLE` (`0x0500`)
 /// 1. `GET_STATUS_SENSOR_READING` (`0x1500`) for `sensor_index`
 pub fn encode_thermal_system_read_req(buf: &mut [u8], sensor_index: u32) -> Result<()> {
-    if buf.len() < ctrl::LEN_THERMAL_SYSTEM_EXECUTE_V2 {
-        return Err(Error::BufferTooSmall);
-    }
-    zero_bytes(&mut buf[..ctrl::LEN_THERMAL_SYSTEM_EXECUTE_V2]);
+    zero_bytes(
+        buf.get_mut(..ctrl::LEN_THERMAL_SYSTEM_EXECUTE_V2)
+            .ok_or(Error::BufferTooSmall)?,
+    );
     // Header (24 bytes):
     //   +0x00 clientAPIVersion = 1
     //   +0x04 clientAPIRevision = 0
@@ -614,11 +638,11 @@ pub fn parse_thermal_channel_info(buf: &[u8]) -> Option<u8> {
     if buf.len() < 0x28 {
         return None;
     }
-    let pri_avg = buf[0x24];
+    let pri_avg = buf.get(0x24).copied().unwrap_or(0xFF);
     if pri_avg < 32 {
         return Some(pri_avg);
     }
-    let pri_max = buf[0x25];
+    let pri_max = buf.get(0x25).copied().unwrap_or(0xFF);
     if pri_max < 32 {
         return Some(pri_max);
     }
@@ -632,10 +656,13 @@ pub fn parse_thermal_channel_info(buf: &[u8]) -> Option<u8> {
 
 /// Encodes `0x2080_853b` (`THERMAL_CHANNEL_GET_STATUS`) request for channel `ch`.
 pub fn encode_thermal_channel_status_req(buf: &mut [u8], ch: u8) -> Result<()> {
-    if buf.len() < ctrl::LEN_THERMAL_CHANNEL_GET_STATUS || ch >= 32 {
+    if ch >= 32 {
         return Err(Error::BufferTooSmall);
     }
-    zero_bytes(&mut buf[..ctrl::LEN_THERMAL_CHANNEL_GET_STATUS]);
+    zero_bytes(
+        buf.get_mut(..ctrl::LEN_THERMAL_CHANNEL_GET_STATUS)
+            .ok_or(Error::BufferTooSmall)?,
+    );
     wr32_le(buf, 0x00, 1);
     wr32_le(buf, 0x04, 1u32 << ch);
     Ok(())
@@ -657,10 +684,10 @@ pub fn decode_thermal_channel_status_mc(buf: &[u8], ch: u8) -> Option<i32> {
 
 /// Encodes `0x2080_9004` (`CLK_GET_INFO_V2`) request for `GPCCLK` and `MCLK`.
 pub fn encode_clk_get_info_v2_req(buf: &mut [u8]) -> Result<()> {
-    if buf.len() < ctrl::LEN_CLK_GET_INFO_V2 {
-        return Err(Error::BufferTooSmall);
-    }
-    zero_bytes(&mut buf[..ctrl::LEN_CLK_GET_INFO_V2]);
+    zero_bytes(
+        buf.get_mut(..ctrl::LEN_CLK_GET_INFO_V2)
+            .ok_or(Error::BufferTooSmall)?,
+    );
     wr32_le(buf, 0x00, 0);
     wr32_le(buf, 0x04, 2);
     wr32_le(buf, 8 + 4, ctrl::CLK_DOMAIN_GPCCLK);
@@ -754,7 +781,10 @@ mod tests {
     impl MsgqMem for LoopbackMem<'_> {
         fn read_status(&mut self, offset: u32, dst: &mut [u8]) -> bool {
             let off = offset as usize;
-            dst.copy_from_slice(&self.statq[off..off + dst.len()]);
+            let Some(src) = self.statq.get(off..off + dst.len()) else {
+                return false;
+            };
+            dst.copy_from_slice(src);
             true
         }
         fn write_status_u32(&mut self, offset: u32, value: u32) -> bool {
@@ -763,13 +793,16 @@ mod tests {
         }
         fn write_command(&mut self, offset: u32, src: &[u8]) -> bool {
             let off = offset as usize;
-            self.cmdq[off..off + src.len()].copy_from_slice(src);
+            let Some(dst) = self.cmdq.get_mut(off..off + src.len()) else {
+                return false;
+            };
+            dst.copy_from_slice(src);
             true
         }
     }
 
     #[test]
-    fn rm_control_roundtrip_over_msgq_v2() {
+    fn rm_control_roundtrip_over_msgq_v2() -> Result<()> {
         let mut cmdq = [0u8; 4 * 4096];
         let mut statq = [0u8; 4 * 4096];
         let mut regs = LoopbackRegs {
@@ -789,7 +822,10 @@ mod tests {
                 gsp_queue_head(0),
                 gsp_queue_tail(0),
                 |h| {
-                    cmdq[..h.len()].copy_from_slice(h);
+                    let Some(dst) = cmdq.get_mut(..h.len()) else {
+                        return false;
+                    };
+                    dst.copy_from_slice(h);
                     true
                 }
             ),
@@ -813,19 +849,23 @@ mod tests {
         //   slot 1: the real GSP_RM_CONTROL reply for seq=7 returning P-state mask 1<<8 (P8)
         let mut evt_payload = [0u8; GspRpcHeader::SIZE];
         let evt_hdr = GspRpcHeader::new(RpcFunction::GspInitDone, 0, 0);
-        evt_hdr
-            .encode(&mut ByteWriter::new(&mut evt_payload))
-            .unwrap();
-        encode_element(&mut statq[4096..8192], NVDM_TYPE_RM_RPC, &evt_payload).unwrap();
+        evt_hdr.encode(&mut ByteWriter::new(&mut evt_payload))?;
+        encode_element(
+            statq.get_mut(4096..8192).ok_or(Error::BufferTooSmall)?,
+            NVDM_TYPE_RM_RPC,
+            &evt_payload,
+        )?;
 
         let mut rep_payload = [0u8; GspRpcHeader::SIZE + RmControlHeader::SIZE + 4];
         let mut rep_rpc =
             GspRpcHeader::new(RpcFunction::GspRmControl, 7, RmControlHeader::SIZE + 4);
         rep_rpc.rpc_result = 0;
         rep_rpc.rpc_result_private = 0;
-        rep_rpc
-            .encode(&mut ByteWriter::new(&mut rep_payload[..GspRpcHeader::SIZE]))
-            .unwrap();
+        rep_rpc.encode(&mut ByteWriter::new(
+            rep_payload
+                .get_mut(..GspRpcHeader::SIZE)
+                .ok_or(Error::BufferTooSmall)?,
+        ))?;
         let rep_ctrl = RmControlHeader {
             h_client: 0xC200_0007,
             h_object: 0xABCD_2080,
@@ -837,17 +877,21 @@ mod tests {
             rmctrl_access_right: 0,
             reserved0: 0,
         };
-        rep_ctrl
-            .encode(&mut ByteWriter::new(
-                &mut rep_payload[GspRpcHeader::SIZE..GspRpcHeader::SIZE + RmControlHeader::SIZE],
-            ))
-            .unwrap();
+        rep_ctrl.encode(&mut ByteWriter::new(
+            rep_payload
+                .get_mut(GspRpcHeader::SIZE..GspRpcHeader::SIZE + RmControlHeader::SIZE)
+                .ok_or(Error::BufferTooSmall)?,
+        ))?;
         wr32_le(
             &mut rep_payload,
             GspRpcHeader::SIZE + RmControlHeader::SIZE,
             1 << 8,
         );
-        encode_element(&mut statq[8192..12288], NVDM_TYPE_RM_RPC, &rep_payload).unwrap();
+        encode_element(
+            statq.get_mut(8192..12288).ok_or(Error::BufferTooSmall)?,
+            NVDM_TYPE_RM_RPC,
+            &rep_payload,
+        )?;
         regs.rx_head = 2;
 
         let mut client = GspRmClient::new(mq, 7);
@@ -859,20 +903,18 @@ mod tests {
             cmdq: &mut cmdq,
             statq: &mut statq,
         };
-        let (st, copied) = client
-            .rm_control(
-                &mut regs,
-                &mut mem,
-                &clock,
-                &mut staging,
-                &mut scratch,
-                0xC200_0007,
-                0xABCD_2080,
-                ctrl::PERF_GET_CURRENT_PSTATE,
-                &mut pstate_buf,
-                1000,
-            )
-            .unwrap();
+        let (st, copied) = client.rm_control(
+            &mut regs,
+            &mut mem,
+            &clock,
+            &mut staging,
+            &mut scratch,
+            0xC200_0007,
+            0xABCD_2080,
+            ctrl::PERF_GET_CURRENT_PSTATE,
+            &mut pstate_buf,
+            1000,
+        )?;
         assert_eq!(st, 0);
         assert_eq!(copied, 4);
         assert_eq!(
@@ -882,27 +924,34 @@ mod tests {
         assert_eq!(regs.tx_head, 1);
         assert_eq!(regs.rx_tail, 2);
         // Verify outbound command carried R620 header_version @ +0, signature @ +4, function=76 @ +12.
-        let sent = &cmdq[4096 + ELEM_HDR_BYTES..];
+        let sent = cmdq
+            .get(4096 + ELEM_HDR_BYTES..)
+            .ok_or(Error::UnexpectedEof)?;
         assert_eq!(rd32_le(sent, 0), crate::rpc::GSP_RPC_HEADER_VERSION);
         assert_eq!(rd32_le(sent, 4), crate::rpc::GSP_RPC_SIGNATURE);
         assert_eq!(rd32_le(sent, 12), RpcFunction::GspRmControl as u32);
+        Ok(())
     }
 
     #[test]
-    fn fifo_device_info_and_codecs() {
+    fn fifo_device_info_and_codecs() -> Result<()> {
         let mut page = [0u8; ctrl::LEN_FIFO_GET_DEVICE_INFO_TABLE];
         wr32_le(&mut page, 4, 1); // numEntries = 1
-        page[8] = 0; // bMore = false
+        if let Some(b) = page.get_mut(8) {
+            *b = 0; // bMore = false
+        }
         let e = ctrl::FIFO_DEVICE_INFO_ENTRIES_OFF;
         wr32_le(&mut page, e + 2 * 4, 1); // RM_ENGINE_TYPE_GR0
         wr32_le(&mut page, e + 3 * 4, 0); // runlist 0
         wr32_le(&mut page, e + 11 * 4, 0x00D0_0000); // runlist pri base
         wr32_le(&mut page, e + 12 * 4, 1); // host-driven
         wr32_le(&mut page, e + 88, 1); // numPbdmas
-        page[e + 92..e + 95].copy_from_slice(b"GR0");
+        page.get_mut(e + 92..e + 95)
+            .ok_or(Error::BufferTooSmall)?
+            .copy_from_slice(b"GR0");
 
         let mut entries = [FifoEngineEntry::default(); 4];
-        let (n, more) = decode_fifo_device_info_page(&page, &mut entries, 0).unwrap();
+        let (n, more) = decode_fifo_device_info_page(&page, &mut entries, 0)?;
         assert_eq!(n, 1);
         assert!(!more);
         assert_eq!(entries[0].rm_engine_type, 1);
@@ -910,12 +959,13 @@ mod tests {
         assert!(entries[0].engine_name.starts_with(b"GR0\0"));
 
         let mut th = [0u8; ctrl::LEN_THERMAL_SYSTEM_EXECUTE_V2];
-        encode_thermal_system_read_req(&mut th, 0).unwrap();
+        encode_thermal_system_read_req(&mut th, 0)?;
         // Simulate 42 C reading on sensor 0
         wr32_le(&mut th, 0x18 + 4, 1);
         wr32_le(&mut th, 0x18 + 12, 2);
         wr32_le(&mut th, 0x18 + 44 + 4, 1);
         wr32_le(&mut th, 0x18 + 44 + 16, 42);
         assert_eq!(decode_thermal_system_read(&th), (2, Some(42_000)));
+        Ok(())
     }
 }

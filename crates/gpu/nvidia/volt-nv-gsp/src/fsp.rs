@@ -78,7 +78,7 @@ fn write_padded(w: &mut ByteWriter<'_>, src: &[u8], total: usize) -> Result<()> 
     let mut rem = pad;
     while rem > 0 {
         let n = rem.min(zeros.len());
-        w.write_bytes(&zeros[..n])?;
+        w.write_bytes(zeros.get(..n).ok_or(Error::BufferTooSmall)?)?;
         rem -= n;
     }
     Ok(())
@@ -139,8 +139,8 @@ pub fn send_fsp_emem_packet<M: MmioRegion, C: Clock>(
 
     // Write packet DWORDs into FSP EMEM starting at offset 0 with auto-increment.
     bar0.write32(fsp::NV_PFSP_EMEMC_0, fsp::EMEMC_AINCW)?;
-    for chunk in packet.chunks_exact(4) {
-        let word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    for chunk in packet.as_chunks::<4>().0 {
+        let word = u32::from_le_bytes(*chunk);
         bar0.write32(fsp::NV_PFSP_EMEMD_0, word)?;
     }
 
@@ -180,9 +180,10 @@ pub fn send_fsp_emem_packet<M: MmioRegion, C: Clock>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use volt_core::ByteView;
 
     #[test]
-    fn encode_cot_packet_exact_868_bytes() {
+    fn encode_cot_packet_exact_868_bytes() -> Result<()> {
         let hash = [0xAAu8; 48];
         let pubkey = [0xBBu8; 97];
         let sig = [0xCCu8; 96];
@@ -197,20 +198,13 @@ mod tests {
             gsp_boot_args_sysmem_offset: 0x2_0000_0000,
         };
         let mut buf = [0u8; FSP_COT_PACKET_SIZE];
-        let n = encode_fsp_cot_packet(&params, &mut buf).unwrap();
+        let n = encode_fsp_cot_packet(&params, &mut buf)?;
         assert_eq!(n, FSP_COT_PACKET_SIZE);
-        assert_eq!(
-            u32::from_le_bytes(buf[0..4].try_into().unwrap()),
-            MCTP_HEADER_SINGLE_PACKET
-        );
-        assert_eq!(
-            u32::from_le_bytes(buf[4..8].try_into().unwrap()),
-            MCTP_MSG_HEADER_COT
-        );
-        assert_eq!(u16::from_le_bytes(buf[8..10].try_into().unwrap()), 2);
-        assert_eq!(
-            u16::from_le_bytes(buf[10..12].try_into().unwrap()),
-            NVDM_PAYLOAD_COT_SIZE as u16
-        );
+        let mut v = ByteView::new(&buf);
+        assert_eq!(v.read_u32_le()?, MCTP_HEADER_SINGLE_PACKET);
+        assert_eq!(v.read_u32_le()?, MCTP_MSG_HEADER_COT);
+        assert_eq!(v.read_u16_le()?, 2);
+        assert_eq!(v.read_u16_le()?, NVDM_PAYLOAD_COT_SIZE as u16);
+        Ok(())
     }
 }

@@ -116,38 +116,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn decode_turing_and_gb207_from_boot0() {
+    fn decode_turing_and_gb207_from_boot0() -> Result<()> {
         // TU102 A1: 0x162000a1
-        let chip = Chipset::from_boot_regs(0x1620_00A1, 0).unwrap();
+        let chip = Chipset::from_boot_regs(0x1620_00A1, 0)?;
         assert_eq!(chip.arch, Architecture::Turing);
         assert_eq!(chip.arch_id, 0x16);
         assert_eq!(chip.impl_id, 0x2);
         assert!(!chip.uses_hopper_gsp_boot());
 
         // Real RTX 5050 Mobile (GB207M A1): BOOT_0 = 0x1b7000a1, with BADF sentinel on boot42
-        let gb207 = Chipset::from_boot_regs(0x1B70_00A1, 0xBADF_5040).unwrap();
+        let gb207 = Chipset::from_boot_regs(0x1B70_00A1, 0xBADF_5040)?;
         assert_eq!(gb207.arch, Architecture::Blackwell);
         assert_eq!(gb207.arch_id, 0x1B);
         assert_eq!(gb207.impl_id, 0x7);
         assert_eq!(gb207.major_rev, 0xA);
         assert_eq!(gb207.minor_rev, 0x1);
         assert!(gb207.is_blackwell_gb20x());
+        Ok(())
     }
 
     #[test]
-    fn decode_ada_and_blackwell_from_boot42() {
+    fn decode_ada_and_blackwell_from_boot42() -> Result<()> {
         // AD102 (Ada: arch=0x19, impl=0x2)
         let ad102_boot42 = (0x19 << 24) | (0x2 << 20) | (0xA << 16) | (0x1 << 12);
-        let ada = Chipset::from_boot_regs(0, ad102_boot42).unwrap();
+        let ada = Chipset::from_boot_regs(0, ad102_boot42)?;
         assert_eq!(ada.arch, Architecture::Ada);
         assert_eq!(ada.impl_id, 0x2);
 
         // GB207 (Blackwell RTX 5050: arch=0x1B, impl=0x7)
         let gb207_boot42 = (0x1B << 24) | (0x7 << 20);
-        let bw = Chipset::from_boot_regs(0, gb207_boot42).unwrap();
+        let bw = Chipset::from_boot_regs(0, gb207_boot42)?;
         assert_eq!(bw.arch, Architecture::Blackwell);
         assert!(bw.uses_hopper_gsp_boot());
         assert!(bw.is_blackwell_gb20x());
+        Ok(())
     }
 
     #[test]

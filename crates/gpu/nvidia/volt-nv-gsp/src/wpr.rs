@@ -169,6 +169,7 @@ impl GspFwWprMeta {
     ///
     /// On Hopper/Blackwell, ACR computes the FB offsets itself during WPR2 setup, so only
     /// sizes, sysmem DMA addresses, magic, and revision are populated by the host.
+    #[allow(clippy::too_many_arguments)]
     pub const fn new_hopper_blackwell(
         elf_size: u64,
         bootloader_size: u64,
@@ -306,13 +307,13 @@ impl LibosMemoryRegionInitArgument {
     #[inline]
     pub const fn tag(bytes: [u8; 8]) -> u64 {
         let mut id = 0u64;
-        let mut i = 0;
-        while i < 8 {
-            if bytes[i] == 0 {
+        let mut rem: &[u8] = &bytes;
+        while let Some((&b, rest)) = rem.split_first() {
+            if b == 0 {
                 break;
             }
-            id = (id << 8) | (bytes[i] as u64);
-            i += 1;
+            id = (id << 8) | (b as u64);
+            rem = rest;
         }
         id
     }
@@ -650,11 +651,17 @@ pub fn init_shared_queue_page_table(
     if page_count == 0 || page_count > 512 || shared_buf.len() < page_count * 4096 {
         return Err(Error::BufferTooSmall);
     }
-    shared_buf[..4096].fill(0);
+    shared_buf
+        .get_mut(..4096)
+        .ok_or(Error::BufferTooSmall)?
+        .fill(0);
     for i in 0..page_count {
         let addr = shared_dma_base + (i as u64) * 4096;
         let off = i * 8;
-        shared_buf[off..off + 8].copy_from_slice(&addr.to_le_bytes());
+        shared_buf
+            .get_mut(off..off + 8)
+            .ok_or(Error::BufferTooSmall)?
+            .copy_from_slice(&addr.to_le_bytes());
     }
     Ok(())
 }
@@ -669,14 +676,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn blackwell_8gib_wpr2_layout_and_roundtrip() {
+    fn blackwell_8gib_wpr2_layout_and_roundtrip() -> Result<()> {
         let fb_8gib = 8u64 * 1024 * 1024 * 1024;
         let elf_size = 48 * 1024 * 1024;
         let booter_size = 256 * 1024;
 
         let meta =
-            GspFwWprMeta::compute_layout(fb_8gib, elf_size, booter_size, GSP_FW_WPR_META_REV_2)
-                .unwrap();
+            GspFwWprMeta::compute_layout(fb_8gib, elf_size, booter_size, GSP_FW_WPR_META_REV_2)?;
         assert_eq!(meta.magic, GSP_FW_WPR_META_MAGIC);
         assert_eq!(meta.revision, GSP_FW_WPR_META_REV_2);
         assert!(meta.non_wpr_heap_offset < meta.gsp_fw_wpr_start);
@@ -688,15 +694,16 @@ mod tests {
 
         let mut buf = [0u8; GspFwWprMeta::SIZE];
         let mut w = ByteWriter::new(&mut buf);
-        meta.encode(&mut w).unwrap();
+        meta.encode(&mut w)?;
         assert_eq!(w.written(), GspFwWprMeta::SIZE);
 
-        let decoded = GspFwWprMeta::decode(&mut ByteView::new(&buf)).unwrap();
+        let decoded = GspFwWprMeta::decode(&mut ByteView::new(&buf))?;
         assert_eq!(decoded, meta);
+        Ok(())
     }
 
     #[test]
-    fn libos_region_and_args_roundtrip() {
+    fn libos_region_and_args_roundtrip() -> Result<()> {
         let region = LibosMemoryRegionInitArgument::new(
             *b"LOGINIT\0",
             0x1_0000_0000,
@@ -705,19 +712,17 @@ mod tests {
             LibosRegionLoc::Sysmem,
         );
         let mut buf = [0u8; LibosMemoryRegionInitArgument::SIZE];
-        region.encode(&mut ByteWriter::new(&mut buf)).unwrap();
+        region.encode(&mut ByteWriter::new(&mut buf))?;
         assert_eq!(
-            LibosMemoryRegionInitArgument::decode(&mut ByteView::new(&buf)).unwrap(),
+            LibosMemoryRegionInitArgument::decode(&mut ByteView::new(&buf))?,
             region
         );
 
         let args =
             GspArgumentsCached::new(GspMsgQueueInitArgs::new_standard(0x2_0000_0000, 64, 128));
         let mut abuf = [0u8; GspArgumentsCached::SIZE];
-        args.encode(&mut ByteWriter::new(&mut abuf)).unwrap();
-        assert_eq!(
-            GspArgumentsCached::decode(&mut ByteView::new(&abuf)).unwrap(),
-            args
-        );
+        args.encode(&mut ByteWriter::new(&mut abuf))?;
+        assert_eq!(GspArgumentsCached::decode(&mut ByteView::new(&abuf))?, args);
+        Ok(())
     }
 }

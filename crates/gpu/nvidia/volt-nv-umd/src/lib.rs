@@ -36,10 +36,13 @@ pub struct UmdDevice<T: KmdTransport> {
 
 impl<T: KmdTransport> UmdDevice<T> {
     pub fn open(transport: T) -> Result<Self> {
-        let mut info = QueryDevice::default();
-        info.uapi_major = volt_nv_hw::uapi::VOLT_NV_UAPI_MAJOR;
-        info.uapi_minor = volt_nv_hw::uapi::VOLT_NV_UAPI_MINOR;
+        let mut info = QueryDevice {
+            uapi_major: volt_nv_hw::uapi::VOLT_NV_UAPI_MAJOR,
+            uapi_minor: volt_nv_hw::uapi::VOLT_NV_UAPI_MINOR,
+            ..QueryDevice::default()
+        };
         transport.query_device(&mut info)?;
+
         Ok(Self { transport, info })
     }
 

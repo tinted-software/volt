@@ -85,35 +85,31 @@ pub const fn nvdm_header(nvdm_type: u32) -> u32 {
 }
 
 #[inline]
-const fn rd32_le(buf: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+fn rd32_le(buf: &[u8], off: usize) -> u32 {
+    buf.get(off..off + 4)
+        .and_then(|s| <[u8; 4]>::try_from(s).ok())
+        .map(u32::from_le_bytes)
+        .unwrap_or(0)
 }
 
 #[inline]
 fn wr32_le(buf: &mut [u8], off: usize, v: u32) {
-    let b = v.to_le_bytes();
-    buf[off] = b[0];
-    buf[off + 1] = b[1];
-    buf[off + 2] = b[2];
-    buf[off + 3] = b[3];
+    if let Some(dst) = buf.get_mut(off..off + 4) {
+        dst.copy_from_slice(&v.to_le_bytes());
+    }
 }
 
 #[inline]
 fn copy_bytes(dst: &mut [u8], src: &[u8]) {
-    let n = dst.len().min(src.len());
-    let mut i = 0;
-    while i < n {
-        dst[i] = src[i];
-        i += 1;
+    for (d, &s) in dst.iter_mut().zip(src.iter()) {
+        *d = s;
     }
 }
 
 #[inline]
 fn zero_bytes(dst: &mut [u8]) {
-    let mut i = 0;
-    while i < dst.len() {
-        dst[i] = core::hint::black_box(0);
-        i += 1;
+    for b in dst.iter_mut() {
+        *b = core::hint::black_box(0);
     }
 }
 
@@ -134,11 +130,16 @@ pub fn encode_element(slot: &mut [u8], nvdm_type: u32, payload: &[u8]) -> Result
     wr32_le(slot, 12, nvdm_header(nvdm_type));
     wr32_le(slot, 16, payload.len() as u32); // nvdmPayloadSize
     wr32_le(slot, 20, 0); // reserved
-    copy_bytes(&mut slot[ELEM_HDR_BYTES..total], payload);
+    copy_bytes(
+        slot.get_mut(ELEM_HDR_BYTES..total)
+            .ok_or(Error::BufferTooSmall)?,
+        payload,
+    );
     Ok(total)
 }
 
 /// Decoded queue element view.
+#[derive(Debug)]
 pub struct Element<'a> {
     pub nvdm_type: u32,
     pub payload: &'a [u8],
@@ -163,7 +164,9 @@ pub fn decode_element(slot: &[u8]) -> Result<Element<'_>> {
     let nvdm_type = rd32_le(slot, 12) >> 24;
     Ok(Element {
         nvdm_type,
-        payload: &slot[ELEM_HDR_BYTES..ELEM_HDR_BYTES + nvdm_payload_size],
+        payload: slot
+            .get(ELEM_HDR_BYTES..ELEM_HDR_BYTES + nvdm_payload_size)
+            .ok_or(Error::InvalidEncoding)?,
     })
 }
 
@@ -179,12 +182,21 @@ pub fn encode_gmcapi_request(
     if out.len() < total {
         return Err(Error::BufferTooSmall);
     }
-    zero_bytes(&mut out[..GMCAPI_HDR_BYTES]);
+    zero_bytes(
+        out.get_mut(..GMCAPI_HDR_BYTES)
+            .ok_or(Error::BufferTooSmall)?,
+    );
     wr32_le(out, 0, command);
     wr32_le(out, 4, data.len() as u32);
-    out[8..16].copy_from_slice(&sequence.to_le_bytes());
+    out.get_mut(8..16)
+        .ok_or(Error::BufferTooSmall)?
+        .copy_from_slice(&sequence.to_le_bytes());
     wr32_le(out, 16, max_response);
-    copy_bytes(&mut out[GMCAPI_HDR_BYTES..total], data);
+    copy_bytes(
+        out.get_mut(GMCAPI_HDR_BYTES..total)
+            .ok_or(Error::BufferTooSmall)?,
+        data,
+    );
     Ok(total)
 }
 
@@ -203,10 +215,15 @@ pub fn write_gmcapi_header_in_place(
     if out.len() < total {
         return Err(Error::BufferTooSmall);
     }
-    zero_bytes(&mut out[..GMCAPI_HDR_BYTES]);
+    zero_bytes(
+        out.get_mut(..GMCAPI_HDR_BYTES)
+            .ok_or(Error::BufferTooSmall)?,
+    );
     wr32_le(out, 0, command);
     wr32_le(out, 4, data_len);
-    out[8..16].copy_from_slice(&sequence.to_le_bytes());
+    out.get_mut(8..16)
+        .ok_or(Error::BufferTooSmall)?
+        .copy_from_slice(&sequence.to_le_bytes());
     wr32_le(out, 16, max_response);
     Ok(total as u32)
 }
@@ -231,12 +248,15 @@ impl GmcapiHeader {
         if GMCAPI_HDR_BYTES + size > buf.len() {
             return Err(Error::InvalidEncoding);
         }
+        let seq_bytes: [u8; 8] = buf
+            .get(8..16)
+            .ok_or(Error::BufferTooSmall)?
+            .try_into()
+            .map_err(|_| Error::BufferTooSmall)?;
         Ok(Self {
             command: rd32_le(buf, 0),
             size: size as u32,
-            sequence: u64::from_le_bytes([
-                buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15],
-            ]),
+            sequence: u64::from_le_bytes(seq_bytes),
             union_word: rd32_le(buf, 16),
             data_len: size,
         })
@@ -265,6 +285,7 @@ pub trait MsgqRegs {
 }
 
 /// Adapter implementing `MsgqRegs` over any `volt_hal::MmioRegion`.
+#[derive(Debug)]
 pub struct MmioMsgqRegs<'a, M: MmioRegion>(pub &'a M);
 
 impl<M: MmioRegion> MsgqRegs for MmioMsgqRegs<'_, M> {
@@ -702,7 +723,10 @@ pub fn send_command(
     let n = bytes_to_elements(total);
     let padded_bytes = (n * ELEMENT_SIZE_MIN) as usize;
     if padded_bytes > total as usize {
-        zero_bytes(&mut staging[total as usize..padded_bytes]);
+        let pad_slice = staging
+            .get_mut(total as usize..padded_bytes)
+            .ok_or(MsgqError::InvalidParamStruct)?;
+        zero_bytes(pad_slice);
     }
     wr32_le(staging, 0, MCTP_MAGIC);
     wr32_le(staging, 4, total);
@@ -724,7 +748,10 @@ pub fn send_command(
             return Err(MsgqError::BusyRetry);
         };
         let s = (i * ELEMENT_SIZE_MIN) as usize;
-        if !mem.write_command(off, &staging[s..s + ELEMENT_SIZE_MIN as usize]) {
+        let elem = staging
+            .get(s..s + ELEMENT_SIZE_MIN as usize)
+            .ok_or(MsgqError::InvalidParamStruct)?;
+        if !mem.write_command(off, elem) {
             return Err(MsgqError::Memory);
         }
     }
@@ -808,7 +835,10 @@ pub fn receive_status(
                 break;
             };
             let s = (i * ELEMENT_SIZE_MIN) as usize;
-            if !mem.read_status(off, &mut staging[s..s + ELEMENT_SIZE_MIN as usize]) {
+            let dst = staging
+                .get_mut(s..s + ELEMENT_SIZE_MIN as usize)
+                .ok_or(MsgqError::InvalidParamStruct)?;
+            if !mem.read_status(off, dst) {
                 return Err(MsgqError::Memory);
             }
             if i == 0 {
@@ -932,6 +962,7 @@ pub const fn nvkv_instruction(opcode: u64, index: u64, key: u64, count_or_imm: u
 }
 
 /// Zero-copy NVKV encoder over a byte buffer (word-aligned, little-endian).
+#[derive(Debug)]
 pub struct NvkvEncoder<'a> {
     buf: &'a mut [u8],
     index: usize,
@@ -948,10 +979,10 @@ impl<'a> NvkvEncoder<'a> {
 
     fn put(&mut self, word: u64) -> Result<()> {
         let off = self.index * 8;
-        if off + 8 > self.buf.len() {
-            return Err(Error::BufferTooSmall);
-        }
-        self.buf[off..off + 8].copy_from_slice(&word.to_le_bytes());
+        self.buf
+            .get_mut(off..off + 8)
+            .ok_or(Error::BufferTooSmall)?
+            .copy_from_slice(&word.to_le_bytes());
         self.index += 1;
         Ok(())
     }
@@ -978,12 +1009,8 @@ impl<'a> NvkvEncoder<'a> {
             values.len() as u64,
         ))?;
         for pair in values.chunks(2) {
-            let lo = u64::from(pair[0]);
-            let hi = if pair.len() > 1 {
-                u64::from(pair[1])
-            } else {
-                0
-            };
+            let lo = u64::from(pair.first().copied().unwrap_or(0));
+            let hi = u64::from(pair.get(1).copied().unwrap_or(0));
             self.put(lo | (hi << 32))?;
         }
         Ok(())
@@ -1010,14 +1037,9 @@ impl<'a> NvkvEncoder<'a> {
     /// `NVKV_SET_ARRAY8`.
     pub fn array8(&mut self, key: u64, bytes: &[u8]) -> Result<()> {
         self.put(nvkv_instruction(NVKV_OP_ARRAY8, 0, key, bytes.len() as u64))?;
-        for i in 0..bytes.len().div_ceil(8) {
+        for slice in bytes.chunks(8) {
             let mut chunk = [0u8; 8];
-            for (j, slot) in chunk.iter_mut().enumerate() {
-                let p = i * 8 + j;
-                if p < bytes.len() {
-                    *slot = bytes[p];
-                }
-            }
+            copy_bytes(&mut chunk, slice);
             self.put(u64::from_le_bytes(chunk))?;
         }
         Ok(())
@@ -1029,13 +1051,11 @@ impl<'a> NvkvEncoder<'a> {
         let len = s.iter().position(|&b| b == 0).unwrap_or(s.len());
         let size = len + 1;
         self.put(nvkv_instruction(NVKV_OP_ARRAY8, 0, key, size as u64))?;
+        let str_bytes = s.get(..len).unwrap_or(&[]);
         for i in 0..size.div_ceil(8) {
             let mut chunk = [0u8; 8];
-            for (j, slot) in chunk.iter_mut().enumerate() {
-                let p = i * 8 + j;
-                if p < len {
-                    *slot = s[p];
-                }
+            if let Some(src) = str_bytes.get(i * 8..) {
+                copy_bytes(&mut chunk, src);
             }
             self.put(u64::from_le_bytes(chunk))?;
         }
@@ -1072,17 +1092,11 @@ pub enum NvkvDecodeError {
 }
 
 fn rd64_word(kv: &[u8], i: u64) -> u64 {
-    let at = (i * 8) as usize;
-    u64::from_le_bytes([
-        kv[at],
-        kv[at + 1],
-        kv[at + 2],
-        kv[at + 3],
-        kv[at + 4],
-        kv[at + 5],
-        kv[at + 6],
-        kv[at + 7],
-    ])
+    let at = (i as usize).saturating_mul(8);
+    kv.get(at..at + 8)
+        .and_then(|s| <[u8; 8]>::try_from(s).ok())
+        .map(u64::from_le_bytes)
+        .unwrap_or(0)
 }
 
 /// Zero-copy `nvkvDecode(keyHandler, pKV, maxKVCount, ctx)`.
@@ -1152,7 +1166,9 @@ pub fn nvkv_decode<'a>(
                     return Err(NvkvDecodeError::OutOfRange { decode_index });
                 }
                 let at = (i * 8) as usize;
-                let slice = &kv[at..at + bytes_len as usize];
+                let slice = kv
+                    .get(at..at + bytes_len as usize)
+                    .ok_or(NvkvDecodeError::OutOfRange { decode_index })?;
                 let value = match opcode {
                     NVKV_OP_ARRAY8 => NvkvValue::Array8(slice),
                     NVKV_OP_ARRAY32 => NvkvValue::Array32(slice),
@@ -1276,7 +1292,7 @@ pub mod sc {
 }
 
 /// Inputs for the system-info NVKV encoding (bare-metal Linux desktop, matching `_kgspEncodeSystemInfo`).
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub struct SystemInfoKv {
     pub pci_device_id: u32,     // device<<16 | vendor
     pub pci_sub_device_id: u32, // subdevice<<16 | subvendor
@@ -1517,8 +1533,12 @@ fn copy_cstr(dst: &mut [u8], src: &[u8]) {
     }
     let len = src.iter().position(|&b| b == 0).unwrap_or(src.len());
     let n = len.min(dst.len() - 1);
-    copy_bytes(&mut dst[..n], &src[..n]);
-    dst[n] = 0;
+    if let (Some(d), Some(s)) = (dst.get_mut(..n), src.get(..n)) {
+        copy_bytes(d, s);
+    }
+    if let Some(term) = dst.get_mut(n) {
+        *term = 0;
+    }
 }
 
 fn scalar_u32(val: NvkvValue<'_>) -> Option<u32> {
@@ -1603,26 +1623,24 @@ pub fn decode_static_config(
                 }
             }
             sc::FB_REGION_BASE | sc::FB_REGION_LIMIT | sc::FB_REGION_RESERVED => {
-                let idx = it.index as usize;
-                if idx < FB_REGION_MAX {
-                    if let Some(v) = scalar_u64(it.value) {
-                        match it.key {
-                            sc::FB_REGION_BASE => out.fb_regions[idx].base = v,
-                            sc::FB_REGION_LIMIT => out.fb_regions[idx].limit = v,
-                            _ => out.fb_regions[idx].reserved = v,
-                        }
+                if let Some(region) = out.fb_regions.get_mut(it.index as usize)
+                    && let Some(v) = scalar_u64(it.value)
+                {
+                    match it.key {
+                        sc::FB_REGION_BASE => region.base = v,
+                        sc::FB_REGION_LIMIT => region.limit = v,
+                        _ => region.reserved = v,
                     }
                 }
             }
             sc::FB_REGION_PERFORMANCE | sc::FB_REGION_FLAGS | sc::FB_REGION_TAG => {
-                let idx = it.index as usize;
-                if idx < FB_REGION_MAX {
-                    if let Some(v) = scalar_u32(it.value) {
-                        match it.key {
-                            sc::FB_REGION_PERFORMANCE => out.fb_regions[idx].performance = v,
-                            sc::FB_REGION_FLAGS => out.fb_regions[idx].flags = v,
-                            _ => out.fb_regions[idx].tag = v,
-                        }
+                if let Some(region) = out.fb_regions.get_mut(it.index as usize)
+                    && let Some(v) = scalar_u32(it.value)
+                {
+                    match it.key {
+                        sc::FB_REGION_PERFORMANCE => region.performance = v,
+                        sc::FB_REGION_FLAGS => region.flags = v,
+                        _ => region.tag = v,
                     }
                 }
             }
@@ -1695,6 +1713,7 @@ pub fn decode_static_config(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use volt_core::ByteView;
 
     struct MockRegs {
         tx_head: u32,
@@ -1733,10 +1752,10 @@ mod tests {
     impl MsgqMem for MockMem<'_> {
         fn read_status(&mut self, offset: u32, dst: &mut [u8]) -> bool {
             let off = offset as usize;
-            if off + dst.len() > self.statq.len() {
+            let Some(src) = self.statq.get(off..off + dst.len()) else {
                 return false;
-            }
-            dst.copy_from_slice(&self.statq[off..off + dst.len()]);
+            };
+            dst.copy_from_slice(src);
             true
         }
 
@@ -1751,29 +1770,30 @@ mod tests {
 
         fn write_command(&mut self, offset: u32, src: &[u8]) -> bool {
             let off = offset as usize;
-            if off + src.len() > self.cmdq.len() {
+            let Some(dst) = self.cmdq.get_mut(off..off + src.len()) else {
                 return false;
-            }
-            self.cmdq[off..off + src.len()].copy_from_slice(src);
+            };
+            dst.copy_from_slice(src);
             true
         }
     }
 
     #[test]
-    fn element_roundtrip() {
+    fn element_roundtrip() -> Result<()> {
         let mut slot = [0u8; 4096];
         let payload = b"hello gsp";
-        let n = encode_element(&mut slot, NVDM_TYPE_GMCAPI, payload).unwrap();
+        let n = encode_element(&mut slot, NVDM_TYPE_GMCAPI, payload)?;
         assert_eq!(n, ELEM_HDR_BYTES + payload.len());
-        let el = decode_element(&slot).unwrap();
+        let el = decode_element(&slot)?;
         assert_eq!(el.nvdm_type, NVDM_TYPE_GMCAPI);
         assert_eq!(el.payload, payload);
         assert_eq!(rd32_le(&slot, 8), 0xC000_0001);
         assert_eq!(nvdm_header(NVDM_TYPE_GMCAPI), 0x2610_DE7E);
+        Ok(())
     }
 
     #[test]
-    fn nvkv_system_info_and_static_config_roundtrip() {
+    fn nvkv_system_info_and_static_config_roundtrip() -> Result<()> {
         let mut buf = [0u8; 1024];
         let kv = SystemInfoKv {
             pci_device_id: 0x2DD8_10DE,
@@ -1799,8 +1819,8 @@ mod tests {
             gpu_behind_bridge: true,
             is_primary: false,
         };
-        let n = encode_system_info_kv(&mut buf, &kv).unwrap();
-        let first = u64::from_le_bytes(buf[0..8].try_into().unwrap());
+        let n = encode_system_info_kv(&mut buf, &kv)?;
+        let first = ByteView::new(&buf).read_u64_le()?;
         assert_eq!(
             first,
             nvkv_instruction(NVKV_OP_SEQ32, 0, si::PCI_DEVICE_ID, 3)
@@ -1808,42 +1828,45 @@ mod tests {
         // Ensure NVKV decodes back cleanly and includes CL_FLAGS and IMM32 keys.
         let mut saw_cl_flags = false;
         let mut saw_host_arch = false;
-        nvkv_decode(&buf[..n], (n / 8) as u64, |it| {
-            if it.key == si::CL_FLAGS && it.value == NvkvValue::U64(1) {
-                saw_cl_flags = true;
-            }
-            if it.key == si::HOST_ARCH && it.value == NvkvValue::U32(1) {
-                saw_host_arch = true;
-            }
-            true
-        })
-        .unwrap();
+        nvkv_decode(
+            buf.get(..n).ok_or(Error::BufferTooSmall)?,
+            (n / 8) as u64,
+            |it| {
+                if it.key == si::CL_FLAGS && it.value == NvkvValue::U64(1) {
+                    saw_cl_flags = true;
+                }
+                if it.key == si::HOST_ARCH && it.value == NvkvValue::U32(1) {
+                    saw_host_arch = true;
+                }
+                true
+            },
+        )
+        .map_err(|_| Error::InvalidEncoding)?;
         assert!(saw_cl_flags);
         assert!(saw_host_arch);
 
         // Encode synthetic GSP_INIT static config response and decode it.
         let mut sc_buf = [0u8; 512];
         let mut enc = NvkvEncoder::new(&mut sc_buf);
-        enc.string8(sc::GPU_NAME_STRING, b"NVIDIA GeForce RTX 5050 Laptop GPU")
-            .unwrap();
-        enc.seq64(sc::FB_LENGTH, &[0x2_0000_0000]).unwrap();
-        enc.seq64(sc::BAR1_PDE_BASE, &[0x1_F000_0000, 0x1_F010_0000])
-            .unwrap();
+        enc.string8(sc::GPU_NAME_STRING, b"NVIDIA GeForce RTX 5050 Laptop GPU")?;
+        enc.seq64(sc::FB_LENGTH, &[0x2_0000_0000])?;
+        enc.seq64(sc::BAR1_PDE_BASE, &[0x1_F000_0000, 0x1_F010_0000])?;
         enc.seq32(
             sc::INTERNAL_CLIENT_HANDLE,
             &[0xC1D0_0001, 0x0080_0001, 0x2080_0001],
-        )
-        .unwrap();
-        enc.imm32(sc::FB_REGION_COUNT, 2).unwrap();
-        enc.seq64_idx(0, sc::FB_REGION_BASE, &[0, 0x1_E000_0000, 0])
-            .unwrap();
-        enc.seq64_idx(1, sc::FB_REGION_BASE, &[0x1_E000_0000, 0x1_FFFF_FFFF, 0])
-            .unwrap();
-        enc.imm32(sc::VBIOS_REVISION, 0x9807_2100).unwrap();
+        )?;
+        enc.imm32(sc::FB_REGION_COUNT, 2)?;
+        enc.seq64_idx(0, sc::FB_REGION_BASE, &[0, 0x1_E000_0000, 0])?;
+        enc.seq64_idx(1, sc::FB_REGION_BASE, &[0x1_E000_0000, 0x1_FFFF_FFFF, 0])?;
+        enc.imm32(sc::VBIOS_REVISION, 0x9807_2100)?;
         let sc_bytes = enc.words() * 8;
 
         let mut cfg = GspStaticConfig::ZERO;
-        decode_static_config(&sc_buf[..sc_bytes], &mut cfg).unwrap();
+        decode_static_config(
+            sc_buf.get(..sc_bytes).ok_or(Error::BufferTooSmall)?,
+            &mut cfg,
+        )
+        .map_err(|_| Error::InvalidEncoding)?;
         assert!(
             cfg.gpu_name
                 .starts_with(b"NVIDIA GeForce RTX 5050 Laptop GPU\0")
@@ -1857,10 +1880,11 @@ mod tests {
         assert_eq!(cfg.num_fb_regions, 2);
         assert_eq!(cfg.fb_regions[1].base, 0x1_E000_0000);
         assert_eq!(cfg.vbios_revision, 0x9807_2100);
+        Ok(())
     }
 
     #[test]
-    fn msgq_v2_multi_element_wrap_roundtrip() {
+    fn msgq_v2_multi_element_wrap_roundtrip() -> Result<()> {
         // 4-slot ring (header page + 4 entry pages = 5 * 4096 bytes) to force wrap-around.
         let mut cmdq = [0u8; 5 * 4096];
         let mut statq = [0u8; 5 * 4096];
@@ -1881,7 +1905,10 @@ mod tests {
                 gsp_queue_head(0),
                 gsp_queue_tail(0),
                 |hdr| {
-                    cmdq[..hdr.len()].copy_from_slice(hdr);
+                    let Some(dst) = cmdq.get_mut(..hdr.len()) else {
+                        return false;
+                    };
+                    dst.copy_from_slice(hdr);
                     true
                 },
             ),
@@ -1906,11 +1933,12 @@ mod tests {
         for s in 0..3u32 {
             let slot_off = 4096 + (s as usize) * 4096;
             encode_element(
-                &mut statq[slot_off..slot_off + 4096],
+                statq
+                    .get_mut(slot_off..slot_off + 4096)
+                    .ok_or(Error::BufferTooSmall)?,
                 NVDM_TYPE_GMCAPI,
                 b"ok",
-            )
-            .unwrap();
+            )?;
             regs.rx_head = s + 1;
             let mut mem = MockMem {
                 cmdq: &mut cmdq,
@@ -1929,10 +1957,19 @@ mod tests {
         for (i, b) in big_payload.iter_mut().enumerate() {
             *b = (i & 0xFF) as u8;
         }
-        encode_element(&mut big_elem, NVDM_TYPE_GMCAPI, &big_payload).unwrap();
-        statq[4096 + 3 * 4096..4096 + 4 * 4096].copy_from_slice(&big_elem[0..4096]);
-        statq[4096..4096 + 4096].copy_from_slice(&big_elem[4096..8192]);
-        statq[4096 + 4096..4096 + 2 * 4096].copy_from_slice(&big_elem[8192..12288]);
+        encode_element(&mut big_elem, NVDM_TYPE_GMCAPI, &big_payload)?;
+        statq
+            .get_mut(4096 + 3 * 4096..4096 + 4 * 4096)
+            .ok_or(Error::BufferTooSmall)?
+            .copy_from_slice(big_elem.get(0..4096).ok_or(Error::BufferTooSmall)?);
+        statq
+            .get_mut(4096..4096 + 4096)
+            .ok_or(Error::BufferTooSmall)?
+            .copy_from_slice(big_elem.get(4096..8192).ok_or(Error::BufferTooSmall)?);
+        statq
+            .get_mut(4096 + 4096..4096 + 2 * 4096)
+            .ok_or(Error::BufferTooSmall)?
+            .copy_from_slice(big_elem.get(8192..12288).ok_or(Error::BufferTooSmall)?);
 
         // Publish only 2 of the 3 slots -> must report Incomplete without advancing rx_tail!
         regs.rx_head = 5;
@@ -1960,9 +1997,10 @@ mod tests {
                 Ok(ReceivedStatus::Record(NVDM_TYPE_GMCAPI))
             );
             assert_eq!(regs.rx_tail, 6);
-            let el = decode_element(&staging).unwrap();
+            let el = decode_element(&staging)?;
             assert_eq!(el.nvdm_type, NVDM_TYPE_GMCAPI);
             assert_eq!(el.payload, &big_payload[..]);
         }
+        Ok(())
     }
 }

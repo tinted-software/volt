@@ -358,7 +358,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn gsp_system_info_roundtrip() {
+    fn gsp_system_info_roundtrip() -> Result<()> {
         let info = GspSystemInfo {
             gpu_phys_addr: 0xA200_0000,
             gpu_phys_fb_addr: 0x60_0000_0000,
@@ -381,16 +381,14 @@ mod tests {
         };
         let mut buf = [0u8; GspSystemInfo::SIZE];
         let mut w = ByteWriter::new(&mut buf);
-        info.encode(&mut w).unwrap();
+        info.encode(&mut w)?;
         assert_eq!(w.written(), GspSystemInfo::SIZE);
-        assert_eq!(
-            GspSystemInfo::decode(&mut ByteView::new(&buf)).unwrap(),
-            info
-        );
+        assert_eq!(GspSystemInfo::decode(&mut ByteView::new(&buf))?, info);
+        Ok(())
     }
 
     #[test]
-    fn encode_registry_table_pm_keys() {
+    fn encode_registry_table_pm_keys() -> Result<()> {
         let entries = [
             RegistryEntry {
                 name: "EnableDynamicPowerManagement",
@@ -403,16 +401,17 @@ mod tests {
         ];
         let mut buf = [0u8; 256];
         let mut w = ByteWriter::new(&mut buf);
-        let written = encode_registry_table(&entries, &mut w).unwrap();
+        let written = encode_registry_table(&entries, &mut w)?;
         assert_eq!(written, w.written());
 
-        let mut v = ByteView::new(&buf[..written]);
-        assert_eq!(v.read_u32_le().unwrap(), written as u32);
-        assert_eq!(v.read_u32_le().unwrap(), 2);
+        let mut v = ByteView::new(buf.get(..written).ok_or(Error::BufferTooSmall)?);
+        assert_eq!(v.read_u32_le()?, written as u32);
+        assert_eq!(v.read_u32_le()?, 2);
+        Ok(())
     }
 
     #[test]
-    fn rm_headers_roundtrip() {
+    fn rm_headers_roundtrip() -> Result<()> {
         let alloc = RmAllocHeader {
             h_client: 0xC1D0_0001,
             h_parent: 0xC1D0_0001,
@@ -424,11 +423,8 @@ mod tests {
             reserved: [0; 4],
         };
         let mut abuf = [0u8; RmAllocHeader::SIZE];
-        alloc.encode(&mut ByteWriter::new(&mut abuf)).unwrap();
-        assert_eq!(
-            RmAllocHeader::decode(&mut ByteView::new(&abuf)).unwrap(),
-            alloc
-        );
+        alloc.encode(&mut ByteWriter::new(&mut abuf))?;
+        assert_eq!(RmAllocHeader::decode(&mut ByteView::new(&abuf))?, alloc);
 
         let ctrl = RmControlHeader {
             h_client: 0xC1D0_0001,
@@ -442,11 +438,8 @@ mod tests {
             reserved0: 0,
         };
         let mut cbuf = [0u8; RmControlHeader::SIZE];
-        ctrl.encode(&mut ByteWriter::new(&mut cbuf)).unwrap();
-        assert_eq!(
-            RmControlHeader::decode(&mut ByteView::new(&cbuf)).unwrap(),
-            ctrl
-        );
+        ctrl.encode(&mut ByteWriter::new(&mut cbuf))?;
+        assert_eq!(RmControlHeader::decode(&mut ByteView::new(&cbuf))?, ctrl);
 
         let free = RmFreeParams {
             h_root: 0xC1D0_0001,
@@ -455,10 +448,8 @@ mod tests {
             status: 0,
         };
         let mut fbuf = [0u8; RmFreeParams::SIZE];
-        free.encode(&mut ByteWriter::new(&mut fbuf)).unwrap();
-        assert_eq!(
-            RmFreeParams::decode(&mut ByteView::new(&fbuf)).unwrap(),
-            free
-        );
+        free.encode(&mut ByteWriter::new(&mut fbuf))?;
+        assert_eq!(RmFreeParams::decode(&mut ByteView::new(&fbuf))?, free);
+        Ok(())
     }
 }

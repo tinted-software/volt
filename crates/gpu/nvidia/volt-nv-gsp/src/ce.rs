@@ -117,19 +117,19 @@ pub const NOTIFIER_TOKEN_STATUS: u16 = 0xFFFF;
 
 #[inline]
 fn wr32(buf: &mut [u8], off: usize, v: u32) -> Result<()> {
-    if off + 4 > buf.len() {
-        return Err(Error::BufferTooSmall);
-    }
-    buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    let end = off.checked_add(4).ok_or(Error::BufferTooSmall)?;
+    buf.get_mut(off..end)
+        .ok_or(Error::BufferTooSmall)?
+        .copy_from_slice(&v.to_le_bytes());
     Ok(())
 }
 
 #[inline]
 fn wr64(buf: &mut [u8], off: usize, v: u64) -> Result<()> {
-    if off + 8 > buf.len() {
-        return Err(Error::BufferTooSmall);
-    }
-    buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
+    let end = off.checked_add(8).ok_or(Error::BufferTooSmall)?;
+    buf.get_mut(off..end)
+        .ok_or(Error::BufferTooSmall)?
+        .copy_from_slice(&v.to_le_bytes());
     Ok(())
 }
 
@@ -161,38 +161,38 @@ pub const fn work_submit_token_gb20x(runlist: u32, chid: u32) -> u32 {
 
 /// Encodes `NV0000_ALLOC_PARAMETERS` (120 B).
 pub fn encode_client_params(out: &mut [u8], h_client: u32) -> Result<()> {
-    if out.len() < CLIENT_PARAMS_BYTES {
-        return Err(Error::BufferTooSmall);
-    }
-    zero(&mut out[..CLIENT_PARAMS_BYTES]);
+    zero(
+        out.get_mut(..CLIENT_PARAMS_BYTES)
+            .ok_or(Error::BufferTooSmall)?,
+    );
     wr32(out, 0, h_client)?;
     wr32(out, 4, KERNEL_PID)
 }
 
 /// Encodes `NV0080_ALLOC_PARAMETERS` (56 B).
 pub fn encode_device_params(out: &mut [u8], h_client: u32) -> Result<()> {
-    if out.len() < DEVICE_PARAMS_BYTES {
-        return Err(Error::BufferTooSmall);
-    }
-    zero(&mut out[..DEVICE_PARAMS_BYTES]);
+    zero(
+        out.get_mut(..DEVICE_PARAMS_BYTES)
+            .ok_or(Error::BufferTooSmall)?,
+    );
     wr32(out, 4, h_client)
 }
 
 /// Encodes `NV2080_ALLOC_PARAMETERS` (4 B).
 pub fn encode_subdevice_params(out: &mut [u8]) -> Result<()> {
-    if out.len() < SUBDEVICE_PARAMS_BYTES {
-        return Err(Error::BufferTooSmall);
-    }
-    zero(&mut out[..SUBDEVICE_PARAMS_BYTES]);
+    zero(
+        out.get_mut(..SUBDEVICE_PARAMS_BYTES)
+            .ok_or(Error::BufferTooSmall)?,
+    );
     Ok(())
 }
 
 /// Encodes `NV_VASPACE_ALLOCATION_PARAMETERS` (56 B, `PTETABLE_HEAP_MANAGED`).
 pub fn encode_vaspace_params(out: &mut [u8]) -> Result<()> {
-    if out.len() < VASPACE_PARAMS_BYTES {
-        return Err(Error::BufferTooSmall);
-    }
-    zero(&mut out[..VASPACE_PARAMS_BYTES]);
+    zero(
+        out.get_mut(..VASPACE_PARAMS_BYTES)
+            .ok_or(Error::BufferTooSmall)?,
+    );
     wr32(out, 4, VASPACE_FLAGS_HEAP_MANAGED)
 }
 
@@ -243,10 +243,13 @@ fn put_memdesc(
 /// Encodes exact R620 `NV_CHANNEL_ALLOC_PARAMS` (376 B, matching `v620_85_02.rs` / `kchan.rs`).
 pub fn encode_channel_params_r620(out: &mut [u8], p: &ChannelAllocR620) -> Result<()> {
     let eng = copy_engine_nv2080_type(p.ce_index).ok_or(Error::InvalidEncoding)?;
-    if out.len() < CHANNEL_ALLOC_BYTES_R620 || p.chid >= (1 << 12) || p.tsg > 0xFFFF {
+    if p.chid >= (1 << 12) || p.tsg > 0xFFFF {
         return Err(Error::BufferTooSmall);
     }
-    zero(&mut out[..CHANNEL_ALLOC_BYTES_R620]);
+    zero(
+        out.get_mut(..CHANNEL_ALLOC_BYTES_R620)
+            .ok_or(Error::BufferTooSmall)?,
+    );
 
     let flags = OS04_FLAGS_CHANNEL_SKIP_SCRUBBER
         | OS04_FLAGS_PRIVILEGED_CHANNEL
@@ -343,20 +346,20 @@ pub const fn encode_gpfifo_entry_flags(pb_gpu_va: u64, dwords: u32, sync_wait: b
 /// engine work (`WFI_SCOPE_ALL`), flushes GPU writes to sysmem (`SYS_MEMBAR`), and
 /// releases a 64-bit fence semaphore at `sema_va`. Returns dwords written (11).
 pub fn encode_host_fence_release_push(out: &mut [u32], sema_va: u64, fence: u64) -> Result<usize> {
-    if out.len() < 11 {
-        return Err(Error::BufferTooSmall);
-    }
-    out[0] = method_inc(SUBCH_HOST, HOST_METHOD_WFI, 1);
-    out[1] = HOST_WFI_SCOPE_ALL;
-    out[2] = method_inc(SUBCH_HOST, HOST_METHOD_MEM_OP_C, 2);
-    out[3] = HOST_MEM_OP_C_SYS_MEMBAR;
-    out[4] = HOST_MEM_OP_D_OP_MEMBAR;
-    out[5] = method_inc(SUBCH_HOST, HOST_METHOD_SEM_ADDR_LO, 5);
-    out[6] = sema_va as u32;
-    out[7] = (sema_va >> 32) as u32;
-    out[8] = fence as u32;
-    out[9] = (fence >> 32) as u32;
-    out[10] = HOST_SEM_EXECUTE_RELEASE | HOST_SEM_EXECUTE_PAYLOAD_64BIT;
+    let dst = out.get_mut(..11).ok_or(Error::BufferTooSmall)?;
+    dst.copy_from_slice(&[
+        method_inc(SUBCH_HOST, HOST_METHOD_WFI, 1),
+        HOST_WFI_SCOPE_ALL,
+        method_inc(SUBCH_HOST, HOST_METHOD_MEM_OP_C, 2),
+        HOST_MEM_OP_C_SYS_MEMBAR,
+        HOST_MEM_OP_D_OP_MEMBAR,
+        method_inc(SUBCH_HOST, HOST_METHOD_SEM_ADDR_LO, 5),
+        sema_va as u32,
+        (sema_va >> 32) as u32,
+        fence as u32,
+        (fence >> 32) as u32,
+        HOST_SEM_EXECUTE_RELEASE | HOST_SEM_EXECUTE_PAYLOAD_64BIT,
+    ]);
     Ok(11)
 }
 
@@ -373,59 +376,44 @@ pub fn encode_ce_roundtrip_copy_push(
     sema_va: u64,
     sema_payload: u32,
 ) -> Result<usize> {
-    if out.len() < 24 {
-        return Err(Error::BufferTooSmall);
-    }
-    let mut n = 0usize;
-    macro_rules! push {
-        ($w:expr) => {{
-            out[n] = $w;
-            n += 1;
-        }};
-    }
-
-    // 1. Bind BLACKWELL_DMA_COPY_B (0xCAB5) on subchannel 4.
-    push!(method_inc(SUBCH_CE, METHOD_SET_OBJECT, 1));
-    push!(CLASS_COPY_GB20X);
-
-    // 2. Copy 1 (H2D: src_va -> mid_vram_va, virtual addressing via MMU V3 VA space).
-    push!(method_inc(SUBCH_CE, METHOD_OFFSET_IN_UPPER, 4));
-    push!((src_va >> 32) as u32);
-    push!(src_va as u32);
-    push!((mid_vram_va >> 32) as u32);
-    push!(mid_vram_va as u32);
-    push!(method_inc(SUBCH_CE, METHOD_LINE_LENGTH_IN, 1));
-    push!(len_bytes);
-    push!(method_inc(SUBCH_CE, METHOD_LAUNCH_DMA, 1));
-    push!(
+    let dst = out.get_mut(..24).ok_or(Error::BufferTooSmall)?;
+    dst.copy_from_slice(&[
+        // 1. Bind BLACKWELL_DMA_COPY_B (0xCAB5) on subchannel 4.
+        method_inc(SUBCH_CE, METHOD_SET_OBJECT, 1),
+        CLASS_COPY_GB20X,
+        // 2. Copy 1 (H2D: src_va -> mid_vram_va, virtual addressing via MMU V3 VA space).
+        method_inc(SUBCH_CE, METHOD_OFFSET_IN_UPPER, 4),
+        (src_va >> 32) as u32,
+        src_va as u32,
+        (mid_vram_va >> 32) as u32,
+        mid_vram_va as u32,
+        method_inc(SUBCH_CE, METHOD_LINE_LENGTH_IN, 1),
+        len_bytes,
+        method_inc(SUBCH_CE, METHOD_LAUNCH_DMA, 1),
         LAUNCH_DMA_TRANSFER_NON_PIPELINED
             | LAUNCH_DMA_FLUSH_ENABLE
             | LAUNCH_DMA_SRC_PITCH
-            | LAUNCH_DMA_DST_PITCH
-    );
-
-    // 3. Copy 2 (D2H: mid_vram_va -> dst_va) + 1-word semaphore release with SYS flush.
-    push!(method_inc(SUBCH_CE, METHOD_OFFSET_IN_UPPER, 4));
-    push!((mid_vram_va >> 32) as u32);
-    push!(mid_vram_va as u32);
-    push!((dst_va >> 32) as u32);
-    push!(dst_va as u32);
-    push!(method_inc(SUBCH_CE, METHOD_LINE_LENGTH_IN, 1));
-    push!(len_bytes);
-    push!(method_inc(SUBCH_CE, METHOD_SET_SEMAPHORE_A, 3));
-    push!((sema_va >> 32) as u32);
-    push!(sema_va as u32);
-    push!(sema_payload);
-    push!(method_inc(SUBCH_CE, METHOD_LAUNCH_DMA, 1));
-    push!(
+            | LAUNCH_DMA_DST_PITCH,
+        // 3. Copy 2 (D2H: mid_vram_va -> dst_va) + 1-word semaphore release with SYS flush.
+        method_inc(SUBCH_CE, METHOD_OFFSET_IN_UPPER, 4),
+        (mid_vram_va >> 32) as u32,
+        mid_vram_va as u32,
+        (dst_va >> 32) as u32,
+        dst_va as u32,
+        method_inc(SUBCH_CE, METHOD_LINE_LENGTH_IN, 1),
+        len_bytes,
+        method_inc(SUBCH_CE, METHOD_SET_SEMAPHORE_A, 3),
+        (sema_va >> 32) as u32,
+        sema_va as u32,
+        sema_payload,
+        method_inc(SUBCH_CE, METHOD_LAUNCH_DMA, 1),
         LAUNCH_DMA_TRANSFER_NON_PIPELINED
             | LAUNCH_DMA_FLUSH_ENABLE
             | LAUNCH_DMA_SEMAPHORE_ONE_WORD
             | LAUNCH_DMA_SRC_PITCH
-            | LAUNCH_DMA_DST_PITCH
-    );
-
-    Ok(n)
+            | LAUNCH_DMA_DST_PITCH,
+    ]);
+    Ok(24)
 }
 
 /// Encodes a Copy Engine (`0xCAB5`) pushbuffer performing one virtual-addressed DMA copy
@@ -440,38 +428,29 @@ pub fn encode_ce_copy_push(
     sema_va: u64,
     sema_payload: u32,
 ) -> Result<usize> {
-    if out.len() < 15 {
-        return Err(Error::BufferTooSmall);
-    }
-    let mut n = 0usize;
-    macro_rules! push {
-        ($w:expr) => {{
-            out[n] = $w;
-            n += 1;
-        }};
-    }
-    push!(method_inc(SUBCH_CE, METHOD_SET_OBJECT, 1));
-    push!(CLASS_COPY_GB20X);
-    push!(method_inc(SUBCH_CE, METHOD_OFFSET_IN_UPPER, 4));
-    push!((src_va >> 32) as u32);
-    push!(src_va as u32);
-    push!((dst_va >> 32) as u32);
-    push!(dst_va as u32);
-    push!(method_inc(SUBCH_CE, METHOD_LINE_LENGTH_IN, 1));
-    push!(len_bytes);
-    push!(method_inc(SUBCH_CE, METHOD_SET_SEMAPHORE_A, 3));
-    push!((sema_va >> 32) as u32);
-    push!(sema_va as u32);
-    push!(sema_payload);
-    push!(method_inc(SUBCH_CE, METHOD_LAUNCH_DMA, 1));
-    push!(
+    let dst = out.get_mut(..15).ok_or(Error::BufferTooSmall)?;
+    dst.copy_from_slice(&[
+        method_inc(SUBCH_CE, METHOD_SET_OBJECT, 1),
+        CLASS_COPY_GB20X,
+        method_inc(SUBCH_CE, METHOD_OFFSET_IN_UPPER, 4),
+        (src_va >> 32) as u32,
+        src_va as u32,
+        (dst_va >> 32) as u32,
+        dst_va as u32,
+        method_inc(SUBCH_CE, METHOD_LINE_LENGTH_IN, 1),
+        len_bytes,
+        method_inc(SUBCH_CE, METHOD_SET_SEMAPHORE_A, 3),
+        (sema_va >> 32) as u32,
+        sema_va as u32,
+        sema_payload,
+        method_inc(SUBCH_CE, METHOD_LAUNCH_DMA, 1),
         LAUNCH_DMA_TRANSFER_NON_PIPELINED
             | LAUNCH_DMA_FLUSH_ENABLE
             | LAUNCH_DMA_SEMAPHORE_ONE_WORD
             | LAUNCH_DMA_SRC_PITCH
-            | LAUNCH_DMA_DST_PITCH
-    );
-    Ok(n)
+            | LAUNCH_DMA_DST_PITCH,
+    ]);
+    Ok(15)
 }
 
 /// Writes the 16-byte `NvNotification` work-submit-token record at `notifier[0x10..0x20]`.
@@ -480,15 +459,16 @@ pub fn write_work_submit_token_notifier(
     time_ns: u64,
     token: u32,
 ) -> Result<()> {
-    if notifier.len() < NOTIFIER_TOKEN_OFFSET + 16 {
-        return Err(Error::BufferTooSmall);
-    }
     wr32(notifier, NOTIFIER_TOKEN_OFFSET, (time_ns >> 32) as u32)?;
     wr32(notifier, NOTIFIER_TOKEN_OFFSET + 4, time_ns as u32)?;
     wr32(notifier, NOTIFIER_TOKEN_OFFSET + 8, token)?;
-    notifier[NOTIFIER_TOKEN_OFFSET + 12..NOTIFIER_TOKEN_OFFSET + 14]
+    notifier
+        .get_mut(NOTIFIER_TOKEN_OFFSET + 12..NOTIFIER_TOKEN_OFFSET + 14)
+        .ok_or(Error::BufferTooSmall)?
         .copy_from_slice(&0u16.to_le_bytes());
-    notifier[NOTIFIER_TOKEN_OFFSET + 14..NOTIFIER_TOKEN_OFFSET + 16]
+    notifier
+        .get_mut(NOTIFIER_TOKEN_OFFSET + 14..NOTIFIER_TOKEN_OFFSET + 16)
+        .ok_or(Error::BufferTooSmall)?
         .copy_from_slice(&NOTIFIER_TOKEN_STATUS.to_le_bytes());
     Ok(())
 }
@@ -498,7 +478,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn gb20x_ce_channel_params_and_pushbuffer_encoding() {
+    fn gb20x_ce_channel_params_and_pushbuffer_encoding() -> Result<()> {
+        use volt_core::ByteView;
+
         assert_eq!(work_submit_token_gb20x(13, 1), 0x400D_0001);
         assert_eq!(copy_engine_nv2080_type(4), Some(13));
 
@@ -520,17 +502,17 @@ mod tests {
             notifier_dma: 0x0_F001_0000,
             notifier_size: 0x30,
         };
-        encode_channel_params_r620(&mut ch_buf, &p).unwrap();
+        encode_channel_params_r620(&mut ch_buf, &p)?;
         assert_eq!(
-            u32::from_le_bytes(ch_buf[0x88..0x8C].try_into().unwrap()),
+            ByteView::new(ch_buf.get(0x88..0x8C).ok_or(Error::UnexpectedEof)?).read_u32_le()?,
             13
         );
         assert_eq!(
-            u64::from_le_bytes(ch_buf[0x98..0xA0].try_into().unwrap()),
+            ByteView::new(ch_buf.get(0x98..0xA0).ok_or(Error::UnexpectedEof)?).read_u64_le()?,
             0x1_E860_0000
         );
         assert_eq!(
-            u32::from_le_bytes(ch_buf[0xFC..0x100].try_into().unwrap()),
+            ByteView::new(ch_buf.get(0xFC..0x100).ok_or(Error::UnexpectedEof)?).read_u32_le()?,
             INTERNAL_PRIVILEGE_KERNEL
                 | INTERNAL_ERROR_NOTIFIER_CTXDMA
                 | INTERNAL_ECC_NOTIFIER_NONE
@@ -547,13 +529,13 @@ mod tests {
             4096,
             0x0010_0000_1800,
             0xC0DE_D04E,
-        )
-        .unwrap();
+        )?;
         assert_eq!(dwords, 24);
-        assert_eq!(pb[1], CLASS_COPY_GB20X);
+        assert_eq!(pb.get(1), Some(&CLASS_COPY_GB20X));
         assert_eq!(
-            pb[dwords - 1] & LAUNCH_DMA_SEMAPHORE_ONE_WORD,
-            LAUNCH_DMA_SEMAPHORE_ONE_WORD
+            pb.get(dwords - 1)
+                .map(|w| w & LAUNCH_DMA_SEMAPHORE_ONE_WORD),
+            Some(LAUNCH_DMA_SEMAPHORE_ONE_WORD)
         );
 
         let mut pb1 = [0u32; 16];
@@ -564,15 +546,14 @@ mod tests {
             4096,
             0x1_0000_1800,
             0xC0DE_D04E,
-        )
-        .unwrap();
+        )?;
         assert_eq!(n1, 15);
-        assert_eq!(pb1[1], CLASS_COPY_GB20X);
-        assert_eq!(pb1[8], 4096);
-        assert_eq!(pb1[12], 0xC0DE_D04E);
+        assert_eq!(pb1.get(1), Some(&CLASS_COPY_GB20X));
+        assert_eq!(pb1.get(8), Some(&4096));
+        assert_eq!(pb1.get(12), Some(&0xC0DE_D04E));
         assert_eq!(
-            pb1[n1 - 1] & LAUNCH_DMA_SEMAPHORE_ONE_WORD,
-            LAUNCH_DMA_SEMAPHORE_ONE_WORD
+            pb1.get(n1 - 1).map(|w| w & LAUNCH_DMA_SEMAPHORE_ONE_WORD),
+            Some(LAUNCH_DMA_SEMAPHORE_ONE_WORD)
         );
 
         let gp = encode_gpfifo_entry(0x0010_0000_0000, dwords as u32);
@@ -581,21 +562,21 @@ mod tests {
 
         let mut fpb = [0u32; 16];
         let fn_dw =
-            encode_host_fence_release_push(&mut fpb, 0x0000_0008_0000_1000, 0x0000_0001_0000_0042)
-                .unwrap();
+            encode_host_fence_release_push(&mut fpb, 0x0000_0008_0000_1000, 0x0000_0001_0000_0042)?;
         assert_eq!(fn_dw, 11);
-        assert_eq!(fpb[1], HOST_WFI_SCOPE_ALL);
-        assert_eq!(fpb[4], HOST_MEM_OP_D_OP_MEMBAR);
-        assert_eq!(fpb[6], 0x0000_1000);
-        assert_eq!(fpb[7], 0x0000_0008);
-        assert_eq!(fpb[8], 0x0000_0042);
-        assert_eq!(fpb[9], 0x0000_0001);
+        assert_eq!(fpb.get(1), Some(&HOST_WFI_SCOPE_ALL));
+        assert_eq!(fpb.get(4), Some(&HOST_MEM_OP_D_OP_MEMBAR));
+        assert_eq!(fpb.get(6), Some(&0x0000_1000));
+        assert_eq!(fpb.get(7), Some(&0x0000_0008));
+        assert_eq!(fpb.get(8), Some(&0x0000_0042));
+        assert_eq!(fpb.get(9), Some(&0x0000_0001));
         assert_eq!(
-            fpb[10],
-            HOST_SEM_EXECUTE_RELEASE | HOST_SEM_EXECUTE_PAYLOAD_64BIT
+            fpb.get(10),
+            Some(&(HOST_SEM_EXECUTE_RELEASE | HOST_SEM_EXECUTE_PAYLOAD_64BIT))
         );
 
         let gp_sync = encode_gpfifo_entry_flags(0x0000_0010_0000_0000, 11, true);
         assert_eq!(gp_sync[1] & GP_ENTRY1_SYNC_WAIT, GP_ENTRY1_SYNC_WAIT);
+        Ok(())
     }
 }

@@ -34,7 +34,7 @@ pub const VAS_MAX_PT_PAGES: usize = 256;
 
 /// Tracks every 4 KiB VRAM page-directory and page-table page allocated for a persistent
 /// MMU V3 GPU VA space so teardown releases every page back to [`VramPool`] with zero leaks.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 #[repr(C)]
 pub struct VasPageTableTracker {
     pub count: u32,
@@ -58,20 +58,18 @@ impl VasPageTableTracker {
     #[inline]
     pub fn push(&mut self, pa: u64) -> Result<()> {
         let idx = self.count as usize;
-        if idx >= VAS_MAX_PT_PAGES {
-            return Err(Error::OutOfMemory);
-        }
-        self.pages[idx] = pa;
+        let slot = self.pages.get_mut(idx).ok_or(Error::OutOfMemory)?;
+        *slot = pa;
         self.count += 1;
         Ok(())
     }
 
     pub fn free_all(&mut self, pool: &mut VramPool) {
         let n = (self.count as usize).min(VAS_MAX_PT_PAGES);
-        for i in 0..n {
-            if self.pages[i] != 0 {
-                pool.free(self.pages[i], PAGE_4K);
-                self.pages[i] = 0;
+        for slot in self.pages.iter_mut().take(n) {
+            if *slot != 0 {
+                pool.free(*slot, PAGE_4K);
+                *slot = 0;
             }
         }
         self.count = 0;
@@ -112,7 +110,7 @@ pub fn usable_fb_heap_from_static_cfg(cfg: &GspStaticConfig) -> Option<(u64, u64
     let count = (cfg.num_fb_regions as usize).min(FB_REGION_MAX);
     let mut best_len = 0u64;
     let mut best_range = None;
-    for r in &cfg.fb_regions[..count] {
+    for r in cfg.fb_regions.get(..count).unwrap_or(&[]) {
         let protected = (r.flags & (1 << 2)) != 0;
         if protected || r.limit <= r.base {
             continue;
@@ -272,7 +270,7 @@ impl Bar0VramWindow {
 }
 
 /// Fixed-bitmap 4 KiB-page kernel VRAM pool allocator (up to 128 MiB, `#[repr(C)]` for heap storage).
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 #[repr(C)]
 pub struct VramPool {
     pub base: u64,
@@ -331,15 +329,19 @@ impl VramPool {
 
     #[inline]
     fn bit(&self, idx: usize) -> bool {
-        (self.bitmap[idx / 64] >> (idx % 64)) & 1 != 0
+        self.bitmap
+            .get(idx / 64)
+            .is_some_and(|w| (w >> (idx % 64)) & 1 != 0)
     }
 
     fn set_range(&mut self, start: usize, count: usize, used: bool) {
         for i in start..start + count {
-            if used {
-                self.bitmap[i / 64] |= 1u64 << (i % 64);
-            } else {
-                self.bitmap[i / 64] &= !(1u64 << (i % 64));
+            if let Some(w) = self.bitmap.get_mut(i / 64) {
+                if used {
+                    *w |= 1u64 << (i % 64);
+                } else {
+                    *w &= !(1u64 << (i % 64));
+                }
             }
         }
     }
@@ -361,7 +363,10 @@ impl VramPool {
             let mut i = rem;
             let mut res = None;
             while i + n <= total {
-                if step == 1 && (i & 63) == 0 && i + 64 <= total && self.bitmap[i / 64] == u64::MAX
+                if step == 1
+                    && (i & 63) == 0
+                    && i + 64 <= total
+                    && self.bitmap.get(i / 64).copied() == Some(u64::MAX)
                 {
                     i += 64;
                     continue;
@@ -645,11 +650,11 @@ pub fn vas_alloc_server_pdes_v3<M: MmioRegion, C: Clock>(
     }
     const SHIFTS: [u32; 5] = [56, 47, 38, 29, 21];
     let mut pd = [0u64; 5];
-    for i in 0..5 {
+    for (i, slot) in pd.iter_mut().enumerate() {
         match pool.alloc_zeroed(bar0, win, PAGE_4K, PAGE_4K) {
-            Ok(pa) => pd[i] = pa,
+            Ok(pa) => *slot = pa,
             Err(e) => {
-                for &p in &pd[..i] {
+                for &p in pd.get(..i).unwrap_or(&[]) {
                     pool.free(p, PAGE_4K);
                 }
                 return Err(e);
@@ -661,11 +666,14 @@ pub fn vas_alloc_server_pdes_v3<M: MmioRegion, C: Clock>(
         (a as u64, b as u64, c as u64, d as u64, e as u64)
     };
     let offsets = [i4 * 8, i3 * 8, i2 * 8, i1 * 8];
-    for i in 0..4 {
+    for (pair, &off) in pd.windows(2).zip(offsets.iter()) {
+        let [parent, child] = *pair else {
+            unreachable!();
+        };
         if let Err(e) = win.wr64(
             bar0,
-            pd[i] + offsets[i],
-            make_single_pde_v3(Some((pd[i + 1], true)), false),
+            parent + off,
+            make_single_pde_v3(Some((child, true)), false),
         ) {
             for &p in &pd {
                 pool.free(p, PAGE_4K);
@@ -680,21 +688,34 @@ pub fn vas_alloc_server_pdes_v3<M: MmioRegion, C: Clock>(
         return Err(e);
     }
 
-    for b in &mut params_out[..SERVER_PDES_PARAMS_BYTES] {
+    for b in params_out
+        .get_mut(..SERVER_PDES_PARAMS_BYTES)
+        .ok_or(Error::BufferTooSmall)?
+    {
         *b = core::hint::black_box(0);
     }
-    let put64 = |buf: &mut [u8], o: usize, v: u64| buf[o..o + 8].copy_from_slice(&v.to_le_bytes());
-    let put32 = |buf: &mut [u8], o: usize, v: u32| buf[o..o + 4].copy_from_slice(&v.to_le_bytes());
-    put64(params_out, 0x08, PAGE_2M);
-    put64(params_out, 0x10, SPLIT_VAS_START);
-    put64(params_out, 0x18, SPLIT_VAS_START + SPLIT_VAS_SIZE - 1);
-    put32(params_out, 0x20, 5);
-    for (i, &shift) in SHIFTS.iter().enumerate() {
+    let put64 = |buf: &mut [u8], o: usize, v: u64| -> Result<()> {
+        buf.get_mut(o..o + 8)
+            .ok_or(Error::BufferTooSmall)?
+            .copy_from_slice(&v.to_le_bytes());
+        Ok(())
+    };
+    let put32 = |buf: &mut [u8], o: usize, v: u32| -> Result<()> {
+        buf.get_mut(o..o + 4)
+            .ok_or(Error::BufferTooSmall)?
+            .copy_from_slice(&v.to_le_bytes());
+        Ok(())
+    };
+    put64(params_out, 0x08, PAGE_2M)?;
+    put64(params_out, 0x10, SPLIT_VAS_START)?;
+    put64(params_out, 0x18, SPLIT_VAS_START + SPLIT_VAS_SIZE - 1)?;
+    put32(params_out, 0x20, 5)?;
+    for ((i, &shift), &pd_pa) in SHIFTS.iter().enumerate().zip(pd.iter()) {
         let l = 0x28 + 24 * i;
-        put64(params_out, l, pd[i]);
-        put64(params_out, l + 8, if i == 0 { 0x10 } else { PAGE_4K });
-        put32(params_out, l + 16, 1); // ADDR_FBMEM (aperture 1 in server PDE ctrl)
-        put32(params_out, l + 20, shift);
+        put64(params_out, l, pd_pa)?;
+        put64(params_out, l + 8, if i == 0 { 0x10 } else { PAGE_4K })?;
+        put32(params_out, l + 16, 1)?; // ADDR_FBMEM (aperture 1 in server PDE ctrl)
+        put32(params_out, l + 20, shift)?;
     }
     Ok(pd[0])
 }
@@ -778,11 +799,11 @@ pub fn vas_alloc_server_pdes_v3_tracked<M: MmioRegion, C: Clock>(
     }
     const SHIFTS: [u32; 5] = [56, 47, 38, 29, 21];
     let mut pd = [0u64; 5];
-    for i in 0..5 {
+    for (i, slot) in pd.iter_mut().enumerate() {
         match pool.alloc_zeroed(bar0, win, PAGE_4K, PAGE_4K) {
-            Ok(pa) => pd[i] = pa,
+            Ok(pa) => *slot = pa,
             Err(e) => {
-                for &p in &pd[..i] {
+                for &p in pd.get(..i).unwrap_or(&[]) {
                     pool.free(p, PAGE_4K);
                 }
                 return Err(e);
@@ -794,11 +815,14 @@ pub fn vas_alloc_server_pdes_v3_tracked<M: MmioRegion, C: Clock>(
         (a as u64, b as u64, c as u64, d as u64, e as u64)
     };
     let offsets = [i4 * 8, i3 * 8, i2 * 8, i1 * 8];
-    for i in 0..4 {
+    for (pair, &off) in pd.windows(2).zip(offsets.iter()) {
+        let [parent, child] = *pair else {
+            unreachable!();
+        };
         if let Err(e) = win.wr64(
             bar0,
-            pd[i] + offsets[i],
-            make_single_pde_v3(Some((pd[i + 1], true)), false),
+            parent + off,
+            make_single_pde_v3(Some((child, true)), false),
         ) {
             for &p in &pd {
                 pool.free(p, PAGE_4K);
@@ -817,21 +841,34 @@ pub fn vas_alloc_server_pdes_v3_tracked<M: MmioRegion, C: Clock>(
         tracker.push(p)?;
     }
 
-    for b in &mut params_out[..SERVER_PDES_PARAMS_BYTES] {
+    for b in params_out
+        .get_mut(..SERVER_PDES_PARAMS_BYTES)
+        .ok_or(Error::BufferTooSmall)?
+    {
         *b = core::hint::black_box(0);
     }
-    let put64 = |buf: &mut [u8], o: usize, v: u64| buf[o..o + 8].copy_from_slice(&v.to_le_bytes());
-    let put32 = |buf: &mut [u8], o: usize, v: u32| buf[o..o + 4].copy_from_slice(&v.to_le_bytes());
-    put64(params_out, 0x08, PAGE_2M);
-    put64(params_out, 0x10, SPLIT_VAS_START);
-    put64(params_out, 0x18, SPLIT_VAS_START + SPLIT_VAS_SIZE - 1);
-    put32(params_out, 0x20, 5);
-    for (i, &shift) in SHIFTS.iter().enumerate() {
+    let put64 = |buf: &mut [u8], o: usize, v: u64| -> Result<()> {
+        buf.get_mut(o..o + 8)
+            .ok_or(Error::BufferTooSmall)?
+            .copy_from_slice(&v.to_le_bytes());
+        Ok(())
+    };
+    let put32 = |buf: &mut [u8], o: usize, v: u32| -> Result<()> {
+        buf.get_mut(o..o + 4)
+            .ok_or(Error::BufferTooSmall)?
+            .copy_from_slice(&v.to_le_bytes());
+        Ok(())
+    };
+    put64(params_out, 0x08, PAGE_2M)?;
+    put64(params_out, 0x10, SPLIT_VAS_START)?;
+    put64(params_out, 0x18, SPLIT_VAS_START + SPLIT_VAS_SIZE - 1)?;
+    put32(params_out, 0x20, 5)?;
+    for ((i, &shift), &pd_pa) in SHIFTS.iter().enumerate().zip(pd.iter()) {
         let l = 0x28 + 24 * i;
-        put64(params_out, l, pd[i]);
-        put64(params_out, l + 8, if i == 0 { 0x10 } else { PAGE_4K });
-        put32(params_out, l + 16, 1);
-        put32(params_out, l + 20, shift);
+        put64(params_out, l, pd_pa)?;
+        put64(params_out, l + 8, if i == 0 { 0x10 } else { PAGE_4K })?;
+        put32(params_out, l + 16, 1)?;
+        put32(params_out, l + 20, shift)?;
     }
     Ok(pd[0])
 }
@@ -957,9 +994,9 @@ mod tests {
     use crate::msgq::FbRegionInfo;
     use core::cell::{Cell, RefCell};
 
-    extern crate std;
-    use std::vec;
-    use std::vec::Vec;
+    extern crate alloc;
+    use alloc::vec;
+    use alloc::vec::Vec;
 
     struct MockClock(Cell<u64>);
     impl Clock for MockClock {
@@ -1011,13 +1048,10 @@ mod tests {
             {
                 let pa = self.win_base.get() as usize + (offset - mmu_reg::NV_PRAMIN_BASE);
                 let mem = self.vram.borrow();
-                if pa + 4 <= mem.len() {
-                    return Ok(u32::from_le_bytes([
-                        mem[pa],
-                        mem[pa + 1],
-                        mem[pa + 2],
-                        mem[pa + 3],
-                    ]));
+                if let Some(bytes) = mem.get(pa..pa + 4)
+                    && let Ok(arr) = <[u8; 4]>::try_from(bytes)
+                {
+                    return Ok(u32::from_le_bytes(arr));
                 }
             }
             Ok(0)
@@ -1045,8 +1079,8 @@ mod tests {
             {
                 let pa = self.win_base.get() as usize + (offset - mmu_reg::NV_PRAMIN_BASE);
                 let mut mem = self.vram.borrow_mut();
-                if pa + 4 <= mem.len() {
-                    mem[pa..pa + 4].copy_from_slice(&value.to_le_bytes());
+                if let Some(dst) = mem.get_mut(pa..pa + 4) {
+                    dst.copy_from_slice(&value.to_le_bytes());
                 }
             }
             Ok(())
@@ -1061,13 +1095,13 @@ mod tests {
     }
 
     #[test]
-    fn bar1_identity_v3_and_vas_4k_walk() {
+    fn bar1_identity_v3_and_vas_4k_walk() -> Result<()> {
         // Simulated 4 MiB VRAM with BAR1 root at 0x3F_0000 and pool over [0x10_0000..0x3E_0000).
         let bar0 = MockBlackwellMmio::new(4 << 20);
         let clock = MockClock(Cell::new(0));
         let mut win = Bar0VramWindow::new(true);
         let mut pool = VramPool::ZERO;
-        pool.init(0x10_0000, 0x2E_0000).unwrap();
+        pool.init(0x10_0000, 0x2E_0000)?;
 
         let bar1_root = 0x3F_0000u64;
         // 8 MiB BAR1 window, 8 MiB FB -> 6 MiB VRAM 1:1 + 2 MiB doorbell slot at 0x60_0000.
@@ -1079,8 +1113,7 @@ mod tests {
             bar1_root,
             8 << 20,
             8 << 20,
-        )
-        .unwrap();
+        )?;
         assert_eq!(st.active, 1);
         assert_eq!(st.vram_mapped, 6 << 20);
         assert_eq!(st.doorbell_bar1_off, 6 << 20);
@@ -1088,17 +1121,18 @@ mod tests {
         assert_eq!(bar0.tlb_invals.get(), 1);
 
         // Walk root(PD4[0]) -> PD3[0] -> PD2[0] -> PD1[0] -> PD0[2] (VA 4 MiB) -> 2 MiB PTE for 0x40_0000.
-        let pd3 = pde_child_v3(win.rd64(&bar0, bar1_root).unwrap()).unwrap();
-        let pd2 = pde_child_v3(win.rd64(&bar0, pd3).unwrap()).unwrap();
-        let pd1 = pde_child_v3(win.rd64(&bar0, pd2).unwrap()).unwrap();
-        let pd0 = pde_child_v3(win.rd64(&bar0, pd1).unwrap()).unwrap();
-        let pte_4m = win.rd64(&bar0, pd0 + 2 * 16).unwrap();
+        let pd3 = pde_child_v3(win.rd64(&bar0, bar1_root)?).ok_or(Error::InvalidEncoding)?;
+        let pd2 = pde_child_v3(win.rd64(&bar0, pd3)?).ok_or(Error::InvalidEncoding)?;
+        let pd1 = pde_child_v3(win.rd64(&bar0, pd2)?).ok_or(Error::InvalidEncoding)?;
+        let pd0 = pde_child_v3(win.rd64(&bar0, pd1)?).ok_or(Error::InvalidEncoding)?;
+        let pte_4m = win.rd64(&bar0, pd0 + 2 * 16)?;
         assert_eq!(pte_4m, make_rm_pte_v3(0x40_0000, false, 0, false, false));
 
         // Walk doorbell at VA 6 MiB -> PD0[3] small half -> PT_4K[0] -> 0x3_0000 SMSKED_MESSAGE.
-        let db_pt = pde_child_v3(win.rd64(&bar0, pd0 + 3 * 16 + 8).unwrap()).unwrap();
+        let db_pt =
+            pde_child_v3(win.rd64(&bar0, pd0 + 3 * 16 + 8)?).ok_or(Error::InvalidEncoding)?;
         assert_eq!(db_pt, st.doorbell_pt_pa);
-        let db_pte0 = win.rd64(&bar0, db_pt).unwrap();
+        let db_pte0 = win.rd64(&bar0, db_pt)?;
         assert_eq!(
             db_pte0,
             make_rm_pte_v3(0x3_0000, true, PTE_KIND_SMSKED_MESSAGE as u8, false, false)
@@ -1107,7 +1141,7 @@ mod tests {
         // Test VAS server PDEs + 4 KiB page mapping.
         let mut pde_params = [0u8; SERVER_PDES_PARAMS_BYTES];
         let vas_root =
-            vas_alloc_server_pdes_v3(&bar0, &mut win, &clock, &mut pool, &mut pde_params).unwrap();
+            vas_alloc_server_pdes_v3(&bar0, &mut win, &clock, &mut pool, &mut pde_params)?;
         let sys_pages = [0x0000_0001_0000_0000u64, 0x0000_0001_0000_1000u64];
         vas_map_4k_v3(
             &bar0,
@@ -1119,20 +1153,20 @@ mod tests {
             &sys_pages,
             true,
             0,
-        )
-        .unwrap();
+        )?;
         assert_eq!(bar0.last_pdb.get(), vas_root);
 
         // Restore BAR1 root and ensure tables freed cleanly.
         let used_before_restore = pool.used_bytes();
-        restore_bar1_identity_v3(&bar0, &mut win, &clock, &mut pool, &mut st).unwrap();
+        restore_bar1_identity_v3(&bar0, &mut win, &clock, &mut pool, &mut st)?;
         assert_eq!(st.active, 0);
-        assert_eq!(win.rd64(&bar0, bar1_root).unwrap(), 0);
+        assert_eq!(win.rd64(&bar0, bar1_root)?, 0);
         assert!(pool.used_bytes() < used_before_restore);
+        Ok(())
     }
 
     #[test]
-    fn fb_region_selection_picks_largest_unprotected() {
+    fn fb_region_selection_picks_largest_unprotected() -> Result<()> {
         let mut cfg = GspStaticConfig::ZERO;
         cfg.num_fb_regions = 3;
         cfg.fb_regions[0] = FbRegionInfo {
@@ -1149,18 +1183,19 @@ mod tests {
             flags: 1 << 2, // protected
             ..Default::default()
         };
-        let (base, limit) = usable_fb_heap_from_static_cfg(&cfg).unwrap();
+        let (base, limit) = usable_fb_heap_from_static_cfg(&cfg).ok_or(Error::InvalidEncoding)?;
         assert_eq!(base, 0);
         assert_eq!(limit, 0x1_EF5C_FFFF);
+        Ok(())
     }
 
     #[test]
-    fn tracked_vas_map_unmap_and_full_release_zero_leak() {
+    fn tracked_vas_map_unmap_and_full_release_zero_leak() -> Result<()> {
         let bar0 = MockBlackwellMmio::new(1 << 20);
         let clock = MockClock(Cell::new(0));
         let mut win = Bar0VramWindow::new(true);
         let mut pool = VramPool::ZERO;
-        pool.init(0x1000, 512 << 10).unwrap();
+        pool.init(0x1000, 512 << 10)?;
         let mut tracker = VasPageTableTracker::ZERO;
         let mut params = [0u8; SERVER_PDES_PARAMS_BYTES];
 
@@ -1171,8 +1206,7 @@ mod tests {
             &mut pool,
             &mut tracker,
             &mut params,
-        )
-        .unwrap();
+        )?;
         assert_eq!(tracker.count, 5);
         assert_eq!(pool.used_pages, 5);
 
@@ -1190,18 +1224,18 @@ mod tests {
             true,
             false,
             0,
-        )
-        .unwrap();
+        )?;
         assert!(tracker.count > 5);
         assert_eq!(pool.used_pages, tracker.count);
 
         // Unmap those 4 pages and verify PTEs are zeroed
-        vas_unmap_range_4k_v3(&bar0, &mut win, &clock, root, 0x0000_0010_0000_0000, 4).unwrap();
+        vas_unmap_range_4k_v3(&bar0, &mut win, &clock, root, 0x0000_0010_0000_0000, 4)?;
         assert_eq!(bar0.last_pdb.get(), root);
 
         // Free all tracked tables and verify zero VRAM pages leaked
         tracker.free_all(&mut pool);
         assert_eq!(tracker.count, 0);
         assert_eq!(pool.used_pages, 0);
+        Ok(())
     }
 }

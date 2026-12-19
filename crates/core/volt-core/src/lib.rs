@@ -143,43 +143,50 @@ impl<'a> ByteView<'a> {
 
     #[inline]
     pub fn as_remaining_slice(&self) -> &'a [u8] {
-        &self.buf[self.pos..]
+        self.buf.get(self.pos..).unwrap_or(&[])
     }
 
     #[inline]
     pub fn read_bytes(&mut self, len: usize) -> Result<&'a [u8]> {
         let end = self.pos.checked_add(len).ok_or(Error::UnexpectedEof)?;
-        if end > self.buf.len() {
-            return Err(Error::UnexpectedEof);
-        }
-        let slice = &self.buf[self.pos..end];
+        let slice = self.buf.get(self.pos..end).ok_or(Error::UnexpectedEof)?;
         self.pos = end;
         Ok(slice)
     }
 
     #[inline]
     pub fn read_u8(&mut self) -> Result<u8> {
-        Ok(self.read_bytes(1)?[0])
+        self.read_bytes(1)?
+            .first()
+            .copied()
+            .ok_or(Error::UnexpectedEof)
     }
 
     #[inline]
     pub fn read_u16_le(&mut self) -> Result<u16> {
-        let b = self.read_bytes(2)?;
-        Ok(u16::from_le_bytes([b[0], b[1]]))
+        let b: [u8; 2] = self
+            .read_bytes(2)?
+            .try_into()
+            .map_err(|_| Error::UnexpectedEof)?;
+        Ok(u16::from_le_bytes(b))
     }
 
     #[inline]
     pub fn read_u32_le(&mut self) -> Result<u32> {
-        let b = self.read_bytes(4)?;
-        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        let b: [u8; 4] = self
+            .read_bytes(4)?
+            .try_into()
+            .map_err(|_| Error::UnexpectedEof)?;
+        Ok(u32::from_le_bytes(b))
     }
 
     #[inline]
     pub fn read_u64_le(&mut self) -> Result<u64> {
-        let b = self.read_bytes(8)?;
-        Ok(u64::from_le_bytes([
-            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-        ]))
+        let b: [u8; 8] = self
+            .read_bytes(8)?
+            .try_into()
+            .map_err(|_| Error::UnexpectedEof)?;
+        Ok(u64::from_le_bytes(b))
     }
 }
 
@@ -208,7 +215,7 @@ impl<'a> ByteWriter<'a> {
 
     #[inline]
     pub fn as_written(&self) -> &[u8] {
-        &self.buf[..self.pos]
+        self.buf.get(..self.pos).unwrap_or(self.buf)
     }
 
     #[inline]
@@ -217,10 +224,11 @@ impl<'a> ByteWriter<'a> {
             .pos
             .checked_add(data.len())
             .ok_or(Error::BufferTooSmall)?;
-        if end > self.buf.len() {
-            return Err(Error::BufferTooSmall);
-        }
-        self.buf[self.pos..end].copy_from_slice(data);
+        let dst = self
+            .buf
+            .get_mut(self.pos..end)
+            .ok_or(Error::BufferTooSmall)?;
+        dst.copy_from_slice(data);
         self.pos = end;
         Ok(())
     }
@@ -253,25 +261,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn byte_view_and_writer_roundtrip() {
+    fn byte_view_and_writer_roundtrip() -> Result<()> {
         let mut storage = [0u8; 12];
         let mut writer = ByteWriter::new(&mut storage);
-        writer.write_u32_le(0xDEAD_BEEF).unwrap();
-        writer.write_u64_le(0x0123_4567_89AB_CDEF).unwrap();
+        writer.write_u32_le(0xDEAD_BEEF)?;
+        writer.write_u64_le(0x0123_4567_89AB_CDEF)?;
         assert_eq!(writer.written(), 12);
 
         let mut view = ByteView::new(&storage);
-        assert_eq!(view.read_u32_le().unwrap(), 0xDEAD_BEEF);
-        assert_eq!(view.read_u64_le().unwrap(), 0x0123_4567_89AB_CDEF);
+        assert_eq!(view.read_u32_le()?, 0xDEAD_BEEF);
+        assert_eq!(view.read_u64_le()?, 0x0123_4567_89AB_CDEF);
         assert!(view.is_empty());
+        Ok(())
     }
 
     #[test]
-    fn typed_id_index() {
+    fn typed_id_index() -> Result<()> {
         struct Dummy;
-        let id = Id::<Dummy>::from_index(0).unwrap();
+        let id = Id::<Dummy>::from_index(0).ok_or(Error::InvalidEncoding)?;
         assert_eq!(id.index(), 0);
         assert_eq!(id.get(), 1);
         assert!(Id::<Dummy>::from_index(u32::MAX).is_none());
+        Ok(())
     }
 }

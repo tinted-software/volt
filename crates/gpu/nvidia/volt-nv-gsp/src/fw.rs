@@ -234,22 +234,26 @@ fn slice_checked(buf: &[u8], offset: usize, len: usize) -> Result<&[u8]> {
 
 #[inline]
 fn read_u16_at(buf: &[u8], offset: usize) -> Result<u16> {
-    let b = slice_checked(buf, offset, 2)?;
-    Ok(u16::from_le_bytes([b[0], b[1]]))
+    let b: [u8; 2] = slice_checked(buf, offset, 2)?
+        .try_into()
+        .map_err(|_| Error::UnexpectedEof)?;
+    Ok(u16::from_le_bytes(b))
 }
 
 #[inline]
 fn read_u32_at(buf: &[u8], offset: usize) -> Result<u32> {
-    let b = slice_checked(buf, offset, 4)?;
-    Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    let b: [u8; 4] = slice_checked(buf, offset, 4)?
+        .try_into()
+        .map_err(|_| Error::UnexpectedEof)?;
+    Ok(u32::from_le_bytes(b))
 }
 
 #[inline]
 fn read_u64_at(buf: &[u8], offset: usize) -> Result<u64> {
-    let b = slice_checked(buf, offset, 8)?;
-    Ok(u64::from_le_bytes([
-        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-    ]))
+    let b: [u8; 8] = slice_checked(buf, offset, 8)?
+        .try_into()
+        .map_err(|_| Error::UnexpectedEof)?;
+    Ok(u64::from_le_bytes(b))
 }
 
 fn cstr_eq(table: &[u8], offset: usize, target: &str) -> bool {
@@ -257,8 +261,8 @@ fn cstr_eq(table: &[u8], offset: usize, target: &str) -> bool {
         return false;
     };
     let target_bytes = target.as_bytes();
-    if rest.len() <= target_bytes.len() {
+    let Some(prefix) = rest.get(..target_bytes.len()) else {
         return false;
-    }
-    &rest[..target_bytes.len()] == target_bytes && rest[target_bytes.len()] == 0
+    };
+    prefix == target_bytes && rest.get(target_bytes.len()) == Some(&0)
 }

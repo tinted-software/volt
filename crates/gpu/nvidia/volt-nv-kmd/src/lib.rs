@@ -246,7 +246,7 @@ mod tests {
     }
 
     #[test]
-    fn kmd_probe_gsp_boot_rpc_and_d3cold() {
+    fn kmd_probe_gsp_boot_rpc_and_d3cold() -> Result<()> {
         let hal = MockHal {
             mmio: MockMmio {
                 // Ada AD102
@@ -264,44 +264,39 @@ mod tests {
             },
         };
 
-        let mut dev = NvDevice::probe(hal, 0x2684).unwrap();
+        let mut dev = NvDevice::probe(hal, 0x2684)?;
         assert_eq!(dev.chipset().arch, Architecture::Ada);
         assert_eq!(dev.caps().vendor, GpuVendor::Nvidia);
 
-        dev.wait_gsp_riscv_active(10_000).unwrap();
+        dev.wait_gsp_riscv_active(10_000)?;
         assert_eq!(dev.gsp_state(), GspState::WaitingInitDone);
 
         let mut cmdq_mem = [0u8; 4 * GSP_PAGE_SIZE];
         let mut msgq_mem = [0u8; 4 * GSP_PAGE_SIZE];
-        let mut cmdq = GspRingQueue::new(&mut cmdq_mem).unwrap();
-        let mut msgq = GspRingQueue::new(&mut msgq_mem).unwrap();
+        let mut cmdq = GspRingQueue::new(&mut cmdq_mem)?;
+        let mut msgq = GspRingQueue::new(&mut msgq_mem)?;
         cmdq.reset();
         msgq.reset();
 
         // Host sends GSP_SET_SYSTEM_INFO -> rings doorbell QUEUE_HEAD_0 to 1.
-        let seq = dev
-            .send_gsp_rpc(&mut cmdq, RpcFunction::GspRmControl, &[1, 2, 3, 4])
-            .unwrap();
+        let seq = dev.send_gsp_rpc(&mut cmdq, RpcFunction::GspRmControl, &[1, 2, 3, 4])?;
         assert_eq!(seq, 1);
-        assert_eq!(
-            dev.hal.bar0().read32(gsp::reg(gsp::QUEUE_HEAD_0)).unwrap(),
-            1
-        );
+        assert_eq!(dev.hal.bar0().read32(gsp::reg(gsp::QUEUE_HEAD_0))?, 1);
 
         // Simulated GSP firmware posts GSP_INIT_DONE on msgq.
-        msgq.push_rpc(RpcFunction::GspInitDone, 0, &[]).unwrap();
+        msgq.push_rpc(RpcFunction::GspInitDone, 0, &[])?;
         let mut rx_buf = [0u8; 64];
         let (hdr, len) = dev
-            .poll_gsp_message(&mut msgq, &mut rx_buf)
-            .unwrap()
-            .unwrap();
+            .poll_gsp_message(&mut msgq, &mut rx_buf)?
+            .ok_or(Error::WouldBlock)?;
         assert_eq!(hdr.rpc_function, RpcFunction::GspInitDone as u32);
         assert_eq!(len, 0);
         assert_eq!(dev.gsp_state(), GspState::Ready);
 
         // Battery saver + D3cold suspend.
-        dev.set_power_profile(PowerProfile::BatterySaver).unwrap();
-        dev.suspend(PowerState::D3Cold).unwrap();
+        dev.set_power_profile(PowerProfile::BatterySaver)?;
+        dev.suspend(PowerState::D3Cold)?;
         assert_eq!(dev.gsp_state(), GspState::SuspendedD3Cold);
+        Ok(())
     }
 }
