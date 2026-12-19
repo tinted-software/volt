@@ -42,7 +42,7 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.100"
 license = "MIT OR Apache-2.0"
 
 # Zero external crates.io dependencies: internal workspace crates only.
@@ -91,6 +91,6 @@ panic = "abort"
 
 [profile.release-size]
 inherits = "release"
-opt-level = "z"
+opt-level = "s"
 lto = "fat"
 strip = true
